@@ -1,0 +1,1 @@
+"""Migrations for the accounts application."""

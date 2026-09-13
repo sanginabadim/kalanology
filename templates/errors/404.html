@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}صفحه پیدا نشد (404){% endblock %}
+
+{% block content %}
+<div class="row justify-content-center text-center">
+    <div class="col-12 col-md-6">
+        <div class="display-1 fw-bold text-muted">۴۰۴</div>
+        <h1 class="h3 mt-3">صفحه پیدا نشد</h1>
+        <p class="text-muted">صفحه‌ای که دنبال آن هستید وجود ندارد یا منتقل شده است.</p>
+        <a class="btn btn-primary mt-3" href="{% url 'core:home' %}">بازگشت به صفحه اصلی</a>
+    </div>
+</div>
+{% endblock %}

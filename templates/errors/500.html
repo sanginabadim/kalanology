@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}خطای داخلی سرور (500){% endblock %}
+
+{% block content %}
+<div class="row justify-content-center text-center">
+    <div class="col-12 col-md-6">
+        <div class="display-1 fw-bold text-muted">۵۰۰</div>
+        <h1 class="h3 mt-3">خطای داخلی سرور</h1>
+        <p class="text-muted">مشکلی پیش آمده است؛ لطفاً بعداً دوباره تلاش کنید.</p>
+        <a class="btn btn-primary mt-3" href="{% url 'core:home' %}">بازگشت به صفحه اصلی</a>
+    </div>
+</div>
+{% endblock %}

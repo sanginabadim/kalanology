@@ -1,0 +1,85 @@
+/* ==========================================================================
+   Generic Multi-Supplier E-Commerce — core stylesheet
+   Phase 0 — Foundation
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Theme variables
+   All UI colors come from these variables — never hard-code colors in
+   templates. The active theme is selected via <html data-bs-theme="...">.
+   -------------------------------------------------------------------------- */
+:root,
+[data-bs-theme="light"] {
+    --brand-primary: #14B8A6;
+    --brand-primary-dark: #0F766E;
+    --bg-body: #FFFFFF;
+    --bg-surface: #F8FAFC;
+    --text-primary: #0F172A;
+    --text-secondary: #475569;
+    --border-color: #E2E8F0;
+
+    color-scheme: light;
+}
+
+[data-bs-theme="dark"] {
+    --brand-primary: #2DD4BF;
+    --brand-primary-dark: #14B8A6;
+    --bg-body: #000000;
+    --bg-surface: #0F0F0F;
+    --text-primary: #F8FAFC;
+    --text-secondary: #CBD5E1;
+    --border-color: #262626;
+
+    color-scheme: dark;
+}
+
+/* --------------------------------------------------------------------------
+   Base / typography
+   -------------------------------------------------------------------------- */
+body {
+    font-family: "Vazirmatn", system-ui, -apple-system, "Segoe UI", sans-serif;
+    background-color: var(--bg-body);
+    color: var(--text-primary);
+}
+
+a {
+    color: var(--brand-primary);
+}
+
+/* --------------------------------------------------------------------------
+   Theme-aware surfaces
+   -------------------------------------------------------------------------- */
+.navbar,
+footer {
+    background-color: var(--bg-surface);
+    border-bottom-color: var(--border-color);
+    border-top-color: var(--border-color);
+}
+
+.navbar-brand {
+    color: var(--brand-primary);
+}
+
+.card {
+    background-color: var(--bg-surface);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+.btn-outline-secondary {
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+.text-muted {
+    color: var(--text-secondary);
+}
+
+/* --------------------------------------------------------------------------
+   Responsive helpers
+   -------------------------------------------------------------------------- */
+@media (max-width: 575.98px) {
+    .container {
+        padding-inline: 1rem;
+    }
+}

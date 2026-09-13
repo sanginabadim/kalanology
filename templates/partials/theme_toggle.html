@@ -1,0 +1,12 @@
+{% comment %}
+Theme toggle — cycles Light → Dark → System → Light.
+State is kept in localStorage by static/js/theme.js and static/js/main.js.
+{% endcomment %}
+<button type="button"
+        class="btn btn-outline-secondary btn-sm"
+        id="theme-toggle"
+        aria-pressed="false"
+        title="تم روشن">
+    <i class="bi bi-circle-half" aria-hidden="true"></i>
+    <span class="visually-hidden" id="theme-toggle-label">تغییر تم نمایش</span>
+</button>

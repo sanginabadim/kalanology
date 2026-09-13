@@ -1,0 +1,1 @@
+"""Core application — home page and shared error handlers."""
