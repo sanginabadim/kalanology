@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block title %}محصولات{% endblock %}
+
+{% block content %}
+<nav aria-label="مسیر صفحه">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="{% url 'core:home' %}">خانه</a></li>
+        <li class="breadcrumb-item active" aria-current="page">محصولات</li>
+    </ol>
+</nav>
+
+<h1 class="h4 mb-4">محصولات</h1>
+
+{% if page_obj.object_list %}
+<div class="row g-3">
+    {% for product in page_obj %}
+    <div class="col-6 col-md-4 col-lg-3">
+        {% include "catalog/partials/product_card.html" %}
+    </div>
+    {% endfor %}
+</div>
+
+{% include "catalog/partials/pagination.html" %}
+{% else %}
+<div class="alert alert-light border text-center mb-0" role="status">
+    <i class="bi bi-inbox me-1" aria-hidden="true"></i>
+    هنوز محصولی برای نمایش وجود ندارد.
+</div>
+{% endif %}
+{% endblock %}

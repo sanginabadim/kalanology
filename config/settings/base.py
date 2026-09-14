@@ -48,6 +48,7 @@ DJANGO_APPS = [
 PROJECT_APPS = [
     "apps.core",
     "apps.accounts",
+    "apps.catalog",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + PROJECT_APPS

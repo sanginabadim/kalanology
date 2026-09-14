@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block title %}دستهبندی‌ها{% endblock %}
+
+{% block content %}
+<nav aria-label="مسیر صفحه">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="{% url 'core:home' %}">خانه</a></li>
+        <li class="breadcrumb-item active" aria-current="page">دسته‌بندی‌ها</li>
+    </ol>
+</nav>
+
+<h1 class="h4 mb-4">دسته‌بندیها</h1>
+
+{% if categories %}
+<div class="row g-3">
+    {% for category in categories %}
+    <div class="col-12 col-md-6">
+        <div class="card h-100">
+            <div class="card-body">
+                <h2 class="h6 mb-2">
+                    <a class="text-decoration-none" href="{% url 'catalog:category_detail' category.slug %}">{{ category.name }}</a>
+                </h2>
+
+                {% if category.description %}
+                <p class="text-muted small mb-2">{{ category.description|truncatechars:120 }}</p>
+                {% endif %}
+
+                {% if category.children.all %}
+                <ul class="list-inline small mb-0">
+                    {% for child in category.children.all %}
+                    <li class="list-inline-item">
+                        <a href="{% url 'catalog:category_detail' child.slug %}">{{ child.name }}</a>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<div class="alert alert-light border text-center mb-0" role="status">
+    <i class="bi bi-inbox me-1" aria-hidden="true"></i>
+    هنوز دستهبندی‌ای ثبت نشده است.
+</div>
+{% endif %}
+{% endblock %}

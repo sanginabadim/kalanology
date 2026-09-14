@@ -13,6 +13,11 @@
         <p class="text-muted small">
             تم فعلی خود را تغییر دهم و صفحه را refresh کن — انتخاب تو در مرورگر ذخیره می‌شود.
         </p>
+
+        <p class="mt-4 d-flex flex-wrap justify-content-center gap-2">
+            <a class="btn btn-primary" href="{% url 'catalog:product_list' %}">مشاهده محصولات</a>
+            <a class="btn btn-outline-secondary" href="{% url 'catalog:category_list' %}">دسته‌بندی‌ها</a>
+        </p>
     </div>
 </div>
 {% endblock %}

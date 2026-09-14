@@ -1,0 +1,1 @@
+"""Catalog application — categories and supplier-independent products."""

@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% load formatting %}
+
+{% block title %}{{ product.title }}{% endblock %}
+
+{% block content %}
+<nav aria-label="مسیر صفحه">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="{% url 'core:home' %}">خانه</a></li>
+        <li class="breadcrumb-item"><a href="{% url 'catalog:product_list' %}">محصولات</a></li>
+        {% if product.category %}
+        <li class="breadcrumb-item">
+            <a href="{% url 'catalog:category_detail' product.category.slug %}">{{ product.category.name }}</a>
+        </li>
+        {% endif %}
+        <li class="breadcrumb-item active" aria-current="page">{{ product.title }}</li>
+    </ol>
+</nav>
+
+<div class="row g-4">
+    <div class="col-12 col-lg-6">
+        {% if product.display_image %}
+        <img src="{{ product.display_image.url }}" alt="{{ product.title }}" class="img-fluid rounded border product-detail__main">
+        {% else %}
+        <div class="product-card__placeholder product-card__placeholder--lg" aria-hidden="true">
+            <i class="bi bi-image"></i>
+        </div>
+        {% endif %}
+
+        {% if product.active_images %}
+        <div class="row g-2 mt-1">
+            {% for image in product.active_images %}
+            <div class="col-3">
+                <img src="{{ image.image.url }}" alt="{{ image.alt_text|default:product.title }}" loading="lazy" class="img-fluid rounded border">
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+
+    <div class="col-12 col-lg-6">
+        <h1 class="h4 mb-2">{{ product.title }}</h1>
+
+        {% if product.brand %}
+        <p class="text-muted small mb-2">برند: {{ product.brand }}</p>
+        {% endif %}
+
+        {% if product.short_description %}
+        <p class="mb-3">{{ product.short_description }}</p>
+        {% endif %}
+
+        <div class="mb-3">
+            {% if product.final_price is not None %}
+            <span class="price h5">{{ product.final_price|money }}</span>
+            {% if product.has_discount %}
+            <span class="price-old ms-2">{{ product.selling_price|money }}</span>
+            <span class="badge text-bg-danger ms-1">تخفیف</span>
+            {% endif %}
+            {% else %}
+            <span class="text-muted">قیمت هنوز تعیین نشده</span>
+            {% endif %}
+        </div>
+
+        <dl class="row small text-muted mb-0">
+            <dt class="col-5 col-sm-4">تعداد بازدید</dt>
+            <dd class="col-7 col-sm-8">{{ product.views_count|persian_digits }}</dd>
+        </dl>
+    </div>
+</div>
+
+{% if product.description %}
+<section class="mt-4">
+    <h2 class="h6">توضیحات</h2>
+    <div>{{ product.description|linebreaks }}</div>
+</section>
+{% endif %}
+{% endblock %}

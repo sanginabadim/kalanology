@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block title %}{{ category.name }}{% endblock %}
+
+{% block content %}
+<nav aria-label="مسیر صفحه">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="{% url 'core:home' %}">خانه</a></li>
+        <li class="breadcrumb-item"><a href="{% url 'catalog:category_list' %}">دسته‌بندی‌ها</a></li>
+        {% if category.parent %}
+        <li class="breadcrumb-item">
+            <a href="{% url 'catalog:category_detail' category.parent.slug %}">{{ category.parent.name }}</a>
+        </li>
+        {% endif %}
+        <li class="breadcrumb-item active" aria-current="page">{{ category.name }}</li>
+    </ol>
+</nav>
+
+<h1 class="h4 mb-3">{{ category.name }}</h1>
+
+{% if category.description %}
+<p class="text-muted">{{ category.description }}</p>
+{% endif %}
+
+{% if children %}
+<section class="mb-4">
+    <h2 class="h6">زیردستهها</h2>
+    <ul class="list-inline mb-0">
+        {% for child in children %}
+        <li class="list-inline-item">
+            <a class="badge text-bg-light border text-decoration-none" href="{% url 'catalog:category_detail' child.slug %}">{{ child.name }}</a>
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
+
+<h2 class="h6 mb-3">محصولات این دسته</h2>
+
+{% if page_obj.object_list %}
+<div class="row g-3">
+    {% for product in page_obj %}
+    <div class="col-6 col-md-4 col-lg-3">
+        {% include "catalog/partials/product_card.html" %}
+    </div>
+    {% endfor %}
+</div>
+
+{% include "catalog/partials/pagination.html" %}
+{% else %}
+<div class="alert alert-light border text-center mb-0" role="status">
+    <i class="bi bi-inbox me-1" aria-hidden="true"></i>
+    در این دسته محصولی برای نمایش وجود ندارد.
+</div>
+{% endif %}
+{% endblock %}

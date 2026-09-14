@@ -83,3 +83,77 @@ footer {
         padding-inline: 1rem;
     }
 }
+
+/* --------------------------------------------------------------------------
+   Catalog (Phase 2) — all colors come from the theme variables above
+   -------------------------------------------------------------------------- */
+.product-card__image {
+    aspect-ratio: 1 / 1;
+    object-fit: cover;
+    background-color: var(--bg-body);
+}
+
+.product-card__placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    aspect-ratio: 1 / 1;
+    font-size: 2rem;
+    color: var(--text-secondary);
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-color);
+}
+
+.product-card__placeholder--lg {
+    aspect-ratio: 4 / 3;
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+}
+
+.product-detail__main {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    object-fit: contain;
+    background-color: var(--bg-surface);
+}
+
+.price {
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.price-old {
+    color: var(--text-secondary);
+    text-decoration: line-through;
+    font-size: 0.9em;
+}
+
+.pagination .page-link {
+    background-color: var(--bg-surface);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+.pagination .page-item.active .page-link {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #ffffff;
+}
+
+.pagination .page-item.disabled .page-link {
+    background-color: var(--bg-body);
+    color: var(--text-secondary);
+}
+
+.breadcrumb {
+    font-size: 0.875rem;
+}
+
+.breadcrumb a {
+    color: var(--brand-primary);
+    text-decoration: none;
+}
+
+.breadcrumb-item.active {
+    color: var(--text-secondary);
+}
