@@ -23,6 +23,8 @@ from django.urls import reverse
 from apps.catalog.models import Product
 
 from .models import Supplier, SupplierProduct
+from .services.pricing import get_effective_price
+from .services.selection import get_effective_supplier_product
 
 User = get_user_model()
 
@@ -37,6 +39,20 @@ def make_supplier(**kwargs):
 def make_product(title="محصول تست", **kwargs):
     """Create a minimal catalog Product (title is the only required field)."""
     return Product.objects.create(title=title, **kwargs)
+
+
+def make_supply(product, supplier, **kwargs):
+    """Create a supply row (``SupplierProduct``) with Phase-4 friendly defaults.
+
+    Default = an active, cheap, available channel, so each test only has to
+    override the one field it is actually about.
+    """
+    defaults = {
+        "supplier_cost": Decimal("500000"),
+        "availability": SupplierProduct.Availability.AVAILABLE,
+    }
+    defaults.update(kwargs)
+    return SupplierProduct.objects.create(product=product, supplier=supplier, **defaults)
 
 
 class SupplierModelTest(TestCase):
@@ -339,5 +355,295 @@ class SupplierAdminTest(TestCase):
 
         self.assertIn(SupplierProductInline, SupplierAdmin.inlines)
         self.assertIn(ProductSupplyInline, ProductAdmin.inlines)
+
+
+class SupplierSelectionTest(TestCase):
+    """Phase 4 — which supply channel wins for one product."""
+
+    def setUp(self):
+        self.product = make_product(title="محصول انتخاب تأمین‌کننده")
+        self.supplier = make_supplier(name="تأمین‌کننده اصلی")
+
+    # --- no usable channel -------------------------------------------------
+
+    def test_no_supply_rows_returns_none(self):
+        self.assertIsNone(get_effective_supplier_product(self.product))
+
+    def test_single_available_row_is_selected(self):
+        supply = make_supply(self.product, self.supplier)
+        self.assertEqual(get_effective_supplier_product(self.product), supply)
+
+    def test_rows_of_other_products_are_not_considered(self):
+        other_product = make_product(title="محصول دیگر")
+        make_supply(other_product, self.supplier, supplier_cost=Decimal("10000"))
+        self.assertIsNone(get_effective_supplier_product(self.product))
+
+    # --- filtering: inactive supplier, inactive row, out of stock ----------
+
+    def test_inactive_supplier_is_ignored(self):
+        supplier = make_supplier(name="تأمین‌کننده غیرفعال", is_active=False)
+        make_supply(self.product, supplier)
+        self.assertIsNone(get_effective_supplier_product(self.product))
+
+    def test_inactive_supply_row_is_ignored(self):
+        make_supply(self.product, self.supplier, is_active=False)
+        self.assertIsNone(get_effective_supplier_product(self.product))
+
+    def test_out_of_stock_row_is_ignored(self):
+        make_supply(
+            self.product,
+            self.supplier,
+            availability=SupplierProduct.Availability.OUT_OF_STOCK,
+        )
+        self.assertIsNone(get_effective_supplier_product(self.product))
+
+    def test_all_rows_out_of_stock_returns_none(self):
+        for name in ("الف", "ب", "ج"):
+            supplier = make_supplier(name=f"تأمین‌کننده {name}")
+            make_supply(
+                self.product,
+                supplier,
+                supplier_cost=Decimal("100000"),
+                availability=SupplierProduct.Availability.OUT_OF_STOCK,
+            )
+        self.assertIsNone(get_effective_supplier_product(self.product))
+
+    def test_cheaper_out_of_stock_row_does_not_win(self):
+        cheap = make_supplier(name="ارزان اما ناموجود", priority=99)
+        make_supply(
+            self.product,
+            cheap,
+            supplier_cost=Decimal("100000"),
+            availability=SupplierProduct.Availability.OUT_OF_STOCK,
+        )
+        available = make_supplier(name="موجود")
+        chosen = make_supply(self.product, available, supplier_cost=Decimal("900000"))
+        self.assertEqual(get_effective_supplier_product(self.product), chosen)
+
+    # --- priority then supplier_cost ---------------------------------------
+
+    def test_higher_priority_wins_even_when_more_expensive(self):
+        low = make_supplier(name="اولویت پایین", priority=0)
+        make_supply(self.product, low, supplier_cost=Decimal("100000"))
+        high = make_supplier(name="اولویت بالا", priority=5)
+        chosen = make_supply(self.product, high, supplier_cost=Decimal("900000"))
+        self.assertEqual(get_effective_supplier_product(self.product), chosen)
+
+    def test_inactive_supplier_with_highest_priority_is_ignored(self):
+        inactive = make_supplier(
+            name="اولویت بالا اما غیرفعال", priority=99, is_active=False
+        )
+        make_supply(self.product, inactive, supplier_cost=Decimal("10000"))
+        active = make_supplier(name="فعال", priority=0)
+        chosen = make_supply(self.product, active, supplier_cost=Decimal("900000"))
+        self.assertEqual(get_effective_supplier_product(self.product), chosen)
+
+    def test_equal_priority_prefers_lower_cost(self):
+        expensive = make_supplier(name="گران", priority=3)
+        make_supply(self.product, expensive, supplier_cost=Decimal("900000"))
+        cheaper = make_supplier(name="ارزان", priority=3)
+        chosen = make_supply(self.product, cheaper, supplier_cost=Decimal("450000"))
+        self.assertEqual(get_effective_supplier_product(self.product), chosen)
+
+    def test_inactive_supply_row_does_not_win_by_being_cheaper(self):
+        inactive = make_supplier(name="ارزان اما غیرفعال")
+        make_supply(
+            self.product, inactive, supplier_cost=Decimal("10000"), is_active=False
+        )
+        chosen = make_supply(
+            self.product, self.supplier, supplier_cost=Decimal("900000")
+        )
+        self.assertEqual(get_effective_supplier_product(self.product), chosen)
+
+    def test_unknown_cost_never_beats_a_known_cost(self):
+        unknown = make_supplier(name="هزینه نامعلوم")
+        make_supply(self.product, unknown, supplier_cost=None)
+        known = make_supplier(name="هزینه معلوم")
+        chosen = make_supply(self.product, known, supplier_cost=Decimal("900000"))
+        self.assertEqual(get_effective_supplier_product(self.product), chosen)
+
+    def test_complete_tie_is_deterministic(self):
+        first = make_supplier(name="تأمین‌کننده الف")
+        second = make_supplier(name="تأمین‌کننده ب")
+        first_supply = make_supply(
+            self.product, first, supplier_cost=Decimal("100000")
+        )
+        make_supply(self.product, second, supplier_cost=Decimal("100000"))
+        self.assertEqual(get_effective_supplier_product(self.product), first_supply)
+
+    # --- read-only + query efficiency --------------------------------------
+
+    def test_selection_uses_one_query_and_select_related(self):
+        make_supply(self.product, self.supplier)
+        with self.assertNumQueries(1):
+            supply = get_effective_supplier_product(self.product)
+            self.assertEqual(supply.supplier.name, "تأمین‌کننده اصلی")  # joined
+            self.assertEqual(supply.product.title, "محصول انتخاب تأمین‌کننده")
+
+    def test_selection_never_writes_to_the_database(self):
+        make_supply(self.product, self.supplier)
+        before = Product.objects.get(pk=self.product.pk)
+        get_effective_supplier_product(self.product)
+        after = Product.objects.get(pk=self.product.pk)
+        self.assertEqual(after.selling_price, before.selling_price)
+        self.assertEqual(after.updated_at, before.updated_at)
+
+
+class EffectivePricingTest(TestCase):
+    """Phase 4 — clamping our own price into the supplier's announced window."""
+
+    def setUp(self):
+        self.product = make_product(
+            title="محصول قیمت مؤثر", selling_price=Decimal("1000000")
+        )
+        self.supplier = make_supplier(name="تأمین‌کننده قیمت")
+
+    def _supply(self, **kwargs):
+        """Supply row for ``self.supplier`` with only the range overridden."""
+        return make_supply(self.product, self.supplier, **kwargs)
+
+    # --- the three clamping cases ------------------------------------------
+
+    def test_price_inside_the_window_is_kept(self):
+        self._supply(
+            min_selling_price=Decimal("900000"),
+            max_selling_price=Decimal("1200000"),
+        )
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    def test_price_below_the_window_is_raised_to_minimum(self):
+        self._supply(
+            min_selling_price=Decimal("1500000"),
+            max_selling_price=Decimal("2000000"),
+        )
+        self.assertEqual(get_effective_price(self.product), Decimal("1500000"))
+
+    def test_price_above_the_window_is_capped_to_maximum(self):
+        self._supply(
+            min_selling_price=Decimal("500000"),
+            max_selling_price=Decimal("800000"),
+        )
+        self.assertEqual(get_effective_price(self.product), Decimal("800000"))
+
+    # --- open windows (NULL bounds) ----------------------------------------
+
+    def test_open_window_on_both_sides_does_not_clamp(self):
+        self._supply(min_selling_price=None, max_selling_price=None)
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    def test_missing_maximum_leaves_the_price_alone(self):
+        self._supply(min_selling_price=Decimal("500000"), max_selling_price=None)
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    def test_missing_minimum_leaves_the_price_alone(self):
+        self._supply(min_selling_price=None, max_selling_price=Decimal("2000000"))
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    # --- undefined product price (section 11) ------------------------------
+
+    def test_missing_price_returns_none_without_supplier(self):
+        product = make_product(title="محصول بی‌قیمت")
+        self.assertIsNone(get_effective_price(product))
+
+    def test_missing_price_returns_none_even_with_a_valid_supplier(self):
+        product = make_product(title="محصول بی‌قیمت با تأمین‌کننده")
+        make_supply(
+            product,
+            self.supplier,
+            min_selling_price=Decimal("500"),
+            max_selling_price=Decimal("900"),
+        )
+        self.assertIsNone(get_effective_price(product))
+
+    # --- no usable supplier ------------------------------------------------
+
+    def test_no_valid_supplier_returns_the_product_price(self):
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    def test_out_of_stock_supplier_is_ignored(self):
+        self._supply(
+            availability=SupplierProduct.Availability.OUT_OF_STOCK,
+            min_selling_price=Decimal("5000000"),
+        )
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    def test_inactive_supplier_is_ignored(self):
+        inactive = make_supplier(name="تأمین‌کننده غیرفعال قیمت", is_active=False)
+        make_supply(
+            self.product,
+            inactive,
+            min_selling_price=Decimal("5000000"),
+        )
+        self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
+
+    # --- interaction with the product's own pricing -------------------------
+
+    def test_discount_price_is_what_gets_clamped(self):
+        product = make_product(
+            title="محصول تخفیف‌دار",
+            selling_price=Decimal("2000000"),
+            discount_price=Decimal("700000"),
+        )
+        make_supply(
+            product,
+            self.supplier,
+            min_selling_price=Decimal("900000"),
+            max_selling_price=None,
+        )
+        self.assertEqual(get_effective_price(product), Decimal("900000"))
+
+    def test_explicit_supply_row_skips_the_selection_query(self):
+        supply = self._supply(min_selling_price=Decimal("1500000"))
+        with self.assertNumQueries(0):
+            self.assertEqual(
+                get_effective_price(self.product, supply), Decimal("1500000")
+            )
+
+    def test_effective_price_is_never_persisted(self):
+        self._supply(
+            min_selling_price=Decimal("5000000"),
+            max_selling_price=Decimal("6000000"),
+        )
+        self.assertEqual(get_effective_price(self.product), Decimal("5000000"))
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.selling_price, Decimal("1000000"))
+        self.assertIsNone(self.product.discount_price)
+        self.assertEqual(self.product.final_price, Decimal("1000000"))
+
+
+class SupplierPriorityTest(TestCase):
+    """Phase 4 — ``Supplier.priority`` field contract and admin exposure."""
+
+    def test_priority_defaults_to_zero(self):
+        self.assertEqual(make_supplier().priority, 0)
+
+    def test_priority_accepts_larger_and_negative_values(self):
+        self.assertEqual(make_supplier(name="بالا", priority=10).priority, 10)
+        self.assertEqual(make_supplier(name="پایین", priority=-1).priority, -1)
+
+    def test_priority_does_not_change_the_default_ordering(self):
+        """``Meta.ordering`` stays alphabetical; priority is selection-only."""
+        make_supplier(name="ب", priority=10)
+        make_supplier(name="الف", priority=0)
+        self.assertEqual(
+            list(Supplier.objects.values_list("name", flat=True)), ["الف", "ب"]
+        )
+
+    def test_priority_is_exposed_and_editable_in_admin(self):
+        from apps.suppliers.admin import SupplierAdmin
+
+        self.assertIn("priority", SupplierAdmin.list_display)
+        self.assertIn("priority", SupplierAdmin.list_editable)
+        self.assertNotEqual(SupplierAdmin.list_display[0], "priority")
+
+    def test_admin_change_list_renders_priority_column(self):
+        admin_user = User.objects.create_superuser(
+            phone="09120000002", password="test-pass-123"
+        )
+        self.client.force_login(admin_user)
+        make_supplier(name="تأمین‌کننده اولویت‌دار", priority=7)
+        response = self.client.get(reverse("admin:suppliers_supplier_changelist"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "اولویت")
 
 

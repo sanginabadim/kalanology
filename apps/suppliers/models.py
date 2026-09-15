@@ -15,13 +15,24 @@ from .utils import build_unique_slug
 
 
 class Supplier(models.Model):
-    """A product supplier, independent of how its data is received."""
+    """A product supplier, independent of how its data is received.
+
+    ``priority`` is the single preference hint the selection logic uses: a
+    higher value means "prefer this supplier" (see ``services/selection.py``).
+    ``Meta.ordering`` is deliberately left alphabetical — priority only affects
+    *which* supply channel is chosen, never how lists are displayed.
+    """
 
     name = models.CharField(max_length=100, verbose_name="نام")
     slug = models.SlugField(
         max_length=120, unique=True, allow_unicode=True, verbose_name="آدرس"
     )
     description = models.TextField(blank=True, verbose_name="توضیحات")
+    priority = models.IntegerField(
+        default=0,
+        verbose_name="اولویت",
+        help_text="اولویت بالاتر یعنی ترجیح بیشتر هنگام انتخاب تأمین‌کننده.",
+    )
     is_active = models.BooleanField(default=True, verbose_name="فعال")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="بهروزرسانی شده")

@@ -36,8 +36,8 @@ class ProductSupplyInline(admin.TabularInline):
 class SupplierAdmin(admin.ModelAdmin):
     """Admin for suppliers with their product supply rows inline."""
 
-    list_display = ("name", "slug", "is_active", "created_at")
-    list_editable = ("is_active",)
+    list_display = ("name", "slug", "priority", "is_active", "created_at")
+    list_editable = ("priority", "is_active")
     list_filter = ("is_active",)
     search_fields = ("name", "slug", "description")
     ordering = ("name",)
