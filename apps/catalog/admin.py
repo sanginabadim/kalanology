@@ -2,6 +2,8 @@
 
 from django.contrib import admin
 
+from apps.suppliers.admin import ProductSupplyInline
+
 from .models import Category, Product, ProductImage
 
 
@@ -47,4 +49,4 @@ class ProductAdmin(admin.ModelAdmin):
     search_fields = ("title", "slug", "brand")
     readonly_fields = ("views_count", "created_at", "updated_at")
     list_select_related = ("category",)
-    inlines = (ProductImageInline,)
+    inlines = (ProductImageInline, ProductSupplyInline)
