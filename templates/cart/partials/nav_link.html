@@ -1,0 +1,9 @@
+{% load formatting %}
+{# Navbar cart link with the current item count (0 = no badge). #}
+<a class="btn btn-outline-secondary btn-sm position-relative" href="{% url 'cart:detail' %}">
+    <i class="bi bi-cart3" aria-hidden="true"></i>
+    سبد خرید
+    {% if cart_item_count %}
+    <span class="badge text-bg-danger ms-1">{{ cart_item_count|persian_digits }}</span>
+    {% endif %}
+</a>

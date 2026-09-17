@@ -61,6 +61,23 @@
             {% endif %}
         </div>
 
+        <form method="post" action="{% url 'cart:add' %}" class="mb-3">
+            {% csrf_token %}
+            <input type="hidden" name="product_id" value="{{ product.pk }}">
+            <div class="row g-2 align-items-end">
+                <div class="col-4 col-sm-3">
+                    <label class="form-label small mb-1" for="add-to-cart-quantity">تعداد</label>
+                    <input type="number" class="form-control" id="add-to-cart-quantity" name="quantity"
+                           value="1" min="1" max="99" step="1" inputmode="numeric">
+                </div>
+                <div class="col-8 col-sm-5">
+                    <button type="submit" class="btn btn-primary w-100">
+                        <i class="bi bi-cart-plus" aria-hidden="true"></i> افزودن به سبد خرید
+                    </button>
+                </div>
+            </div>
+        </form>
+
         <dl class="row small text-muted mb-0">
             <dt class="col-5 col-sm-4">تعداد بازدید</dt>
             <dd class="col-7 col-sm-8">{{ product.views_count|persian_digits }}</dd>

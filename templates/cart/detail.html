@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% load formatting %}
+
+{% block title %}سبد خرید{% endblock %}
+
+{% block content %}
+<h1 class="h4 mb-3">سبد خرید</h1>
+
+{% if lines %}
+<div class="list-group mb-3">
+    {% for line in lines %}
+    <div class="list-group-item">
+        <div class="row g-3 align-items-center">
+            <div class="col-4 col-md-2">
+                {% if line.product.display_image %}
+                <img src="{{ line.product.display_image.url }}" alt="{{ line.product.title }}" class="img-fluid rounded border">
+                {% else %}
+                <div class="product-card__placeholder" aria-hidden="true"><i class="bi bi-image"></i></div>
+                {% endif %}
+            </div>
+
+            <div class="col-8 col-md-4">
+                <a class="text-decoration-none" href="{% url 'catalog:product_detail' line.product.slug %}">{{ line.product.title }}</a>
+                {% if line.unit_price is not None %}
+                <div class="small text-muted mt-1">قیمت واحد: <span class="price">{{ line.unit_price|money }}</span></div>
+                {% endif %}
+                {% if not line.is_available %}
+                <div class="mt-1">
+                    <span class="badge text-bg-warning">قابل خرید نیست</span>
+                </div>
+                <div class="small text-danger mt-1">{{ line.reason }}</div>
+                {% endif %}
+            </div>
+
+            <div class="col-6 col-md-3">
+                {% if line.is_available %}
+                <form method="post" action="{% url 'cart:update' %}" class="d-flex align-items-center gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="product_id" value="{{ line.product.pk }}">
+                    <label class="visually-hidden" for="cart-quantity-{{ line.product.pk }}">تعداد</label>
+                    <input type="number" class="form-control form-control-sm" id="cart-quantity-{{ line.product.pk }}"
+                           name="quantity" value="{{ line.quantity }}" min="1" max="99" step="1" inputmode="numeric">
+                    <button type="submit" class="btn btn-outline-secondary btn-sm text-nowrap">به‌روزرسانی</button>
+                </form>
+                {% else %}
+                <span class="text-muted small">تعداد: {{ line.quantity|persian_digits }}</span>
+                {% endif %}
+            </div>
+
+            <div class="col-6 col-md-3 text-md-end">
+                {% if line.line_total is not None %}
+                <div class="price">{{ line.line_total|money }}</div>
+                {% else %}
+                <div class="text-muted">—</div>
+                {% endif %}
+                <form method="post" action="{% url 'cart:remove' %}" class="mt-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="product_id" value="{{ line.product.pk }}">
+                    <button type="submit" class="btn btn-outline-danger btn-sm">
+                        <i class="bi bi-trash" aria-hidden="true"></i> حذف
+                    </button>
+                </form>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        {% if summary.unavailable_count %}
+        <p class="small text-danger mb-2">
+            {{ summary.unavailable_count|persian_digits }} کالا در سبد شما قابل خرید نیست و در مجموع محاسبه نشده است.
+        </p>
+        {% endif %}
+        <div class="d-flex justify-content-between align-items-center">
+            <span class="fw-bold">مجموع ({{ summary.total_quantity|persian_digits }} کالا)</span>
+            <span class="price h5 mb-0">{{ summary.total_price|money }}</span>
+        </div>
+    </div>
+</div>
+
+<div class="d-flex flex-wrap gap-2">
+    <a class="btn btn-primary" href="{% url 'catalog:product_list' %}">ادامه خرید</a>
+    <form method="post" action="{% url 'cart:clear' %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-outline-danger">خالی کردن سبد</button>
+    </form>
+</div>
+{% else %}
+<div class="text-center py-5">
+    <i class="bi bi-cart-x display-4 text-muted" aria-hidden="true"></i>
+    <p class="mt-3 mb-3">سبد خرید شما خالی است.</p>
+    <a class="btn btn-primary" href="{% url 'catalog:product_list' %}">ادامه خرید</a>
+</div>
+{% endif %}
+{% endblock %}

@@ -1,4 +1,5 @@
 {% load static %}
+{% load cart_tags %}
 <!DOCTYPE html>
 <html lang="fa" dir="rtl" data-bs-theme="light">
 <head>
@@ -36,6 +37,7 @@
                 <a class="nav-link" href="{% url 'catalog:category_list' %}">دسته‌بندی‌ها</a>
             </div>
             <div class="d-flex align-items-center gap-2">
+                {% cart_link %}
                 {% if request.user.is_authenticated %}
                 <form method="post" action="{% url 'accounts:logout' %}">
                     {% csrf_token %}
@@ -50,6 +52,16 @@
     </nav>
 
     <main class="container flex-fill py-4">
+        {% if messages %}
+        <div class="mb-3">
+            {% for message in messages %}
+            <div class="alert {% if message.level_tag == 'success' %}alert-success{% elif message.level_tag == 'warning' %}alert-warning{% elif message.level_tag == 'error' %}alert-danger{% else %}alert-info{% endif %} mb-2" role="alert">
+                {{ message }}
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
         {% block content %}{% endblock %}
     </main>
 

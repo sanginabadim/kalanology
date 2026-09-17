@@ -3,6 +3,7 @@
 Views stay thin: all business logic lives in ``services``.
 """
 
+from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth import login as auth_login
 from django.contrib.auth import logout as auth_logout
@@ -11,11 +12,18 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
+from apps.cart.services.merge import merge_session_cart_into_user
+from apps.cart.services.session_cart import get_session_cart
+
 from .forms import OTPVerificationForm, PhoneRequestOTPForm
 from .services import otp as otp_service
 from .utils import get_client_ip
 
 SESSION_PHONE_KEY = "otp_phone"
+
+MERGE_SKIPPED_MESSAGE = (
+    "برخی از کالاهای سبد خرید قبلی شما دیگر در دسترس نیستند و نادیده گرفته شدند."
+)
 
 
 def login_view(request):
@@ -64,8 +72,14 @@ def verify_view(request):
             form.add_error("code", str(exc))
         else:
             user.backend = f"{ModelBackend.__module__}.{ModelBackend.__qualname__}"
+            # The guest cart is snapshotted *before* login: ``login()`` flushes
+            # the session when a different user was already authenticated.
+            guest_cart = get_session_cart(request)
             auth_login(request, user)
             request.session.pop(SESSION_PHONE_KEY, None)
+            report = merge_session_cart_into_user(request, user, guest_cart)
+            if report.skipped:
+                messages.warning(request, MERGE_SKIPPED_MESSAGE)
             return redirect("core:home")
 
     otp = otp_service.latest_otp(phone)
