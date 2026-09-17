@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% load formatting %}
+
+{% block title %}سفارش‌های من{% endblock %}
+
+{% block content %}
+<h1 class="h4 mb-3">سفارش‌های من</h1>
+
+{% if page_obj.object_list %}
+<div class="table-responsive">
+    <table class="table align-middle">
+        <thead>
+            <tr>
+                <th scope="col">شماره سفارش</th>
+                <th scope="col">تاریخ</th>
+                <th scope="col">وضعیت</th>
+                <th scope="col">مبلغ کل</th>
+                <th scope="col"><span class="visually-hidden">جزئیات</span></th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for order in page_obj %}
+            <tr>
+                <td><a class="text-decoration-none" href="{% url 'orders:detail' order.number %}">{{ order.number }}</a></td>
+                <td class="small text-muted text-nowrap">{{ order.created_at|date:"Y/m/d H:i"|persian_digits }}</td>
+                <td>{{ order.get_status_display }}</td>
+                <td class="price text-nowrap">{{ order.total_price|money }}</td>
+                <td class="text-end">
+                    <a class="btn btn-outline-secondary btn-sm" href="{% url 'orders:detail' order.number %}">جزئیات</a>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+
+{% include "catalog/partials/pagination.html" %}
+{% else %}
+<div class="alert alert-light border text-center mb-0" role="status">
+    <i class="bi bi-receipt me-1" aria-hidden="true"></i>
+    هنوز سفارشی ثبت نکردهاید.
+</div>
+{% endif %}
+{% endblock %}

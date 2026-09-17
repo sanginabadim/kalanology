@@ -1,0 +1,189 @@
+"""Order models — Phase 6.
+
+An ``Order`` is a historical document. Everything the customer saw and agreed
+to — recipient details, product names, supplier names, purchase and selling
+prices — is *copied* into the order, so the document stays readable and
+correct even if a product, a supplier or a price changes later. That is why
+the two foreign keys on ``OrderItem`` are ``SET_NULL``: the link may vanish,
+the snapshot must not.
+
+Nothing in this app calculates a price. Prices are read from the Phase 4
+services at checkout time and then frozen here — that frozen copy is the whole
+point of an order.
+
+No payment data (gateway authority, reference id, paid_at) exists in this
+phase: orders are created as ``pending_payment`` and an admin changes the
+status by hand.
+"""
+
+from django.conf import settings
+from django.db import models
+from django.db.models import F, Q
+
+
+class OrderStatus(models.TextChoices):
+    """Lifecycle of an order. Deliberately simple — no state machine yet."""
+
+    PENDING_PAYMENT = "pending_payment", "در انتظار پرداخت"
+    PAID = "paid", "پرداخت شده"
+    PROCESSING = "processing", "در حال پردازش"
+    SHIPPED = "shipped", "ارسال شده"
+    DELIVERED = "delivered", "تحویل شده"
+    CANCELED = "canceled", "لغو شده"
+
+
+class Order(models.Model):
+    """A placed order: who receives it, and what it costs."""
+
+    number = models.CharField(max_length=32, unique=True, verbose_name="شماره سفارش")
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="orders",
+        verbose_name="کاربر",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=OrderStatus.choices,
+        default=OrderStatus.PENDING_PAYMENT,
+        verbose_name="وضعیت",
+    )
+
+    # --- recipient snapshot (the user has no stored address in this phase) ---
+    full_name = models.CharField(max_length=150, verbose_name="نام گیرنده")
+    phone = models.CharField(max_length=15, verbose_name="شماره تماس گیرنده")
+    province = models.CharField(max_length=100, verbose_name="استان")
+    city = models.CharField(max_length=100, verbose_name="شهر")
+    address = models.TextField(verbose_name="نشانی")
+    postal_code = models.CharField(
+        max_length=10, blank=True, default="", verbose_name="کد پستی"
+    )
+    note = models.TextField(blank=True, default="", verbose_name="توضیحات")
+
+    # --- money: always Decimal, always calculated on the server ---
+    items_total = models.DecimalField(
+        max_digits=14, decimal_places=0, verbose_name="جمع کالاها"
+    )
+    total_price = models.DecimalField(
+        max_digits=14, decimal_places=0, verbose_name="مبلغ کل"
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="به‌روزرسانی شده")
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        verbose_name = "سفارش"
+        verbose_name_plural = "سفارش‌ها"
+        # Only "money is never negative" is pinned here. ``total_price`` is
+        # intentionally NOT forced to equal ``items_total``: shipping, tax,
+        # discounts and coupons will be added in later phases.
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(items_total__gte=0),
+                name="orders_items_total_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=Q(total_price__gte=0),
+                name="orders_total_price_non_negative",
+            ),
+        ]
+
+    def __str__(self):
+        return f"سفارش {self.number}"
+
+
+class OrderItem(models.Model):
+    """One line of an order, frozen at checkout time.
+
+    ``product`` / ``supplier`` are convenience links that may disappear
+    (``SET_NULL``); ``product_title`` / ``supplier_name`` are the snapshot the
+    document is actually read from.
+    """
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="items",
+        verbose_name="سفارش",
+    )
+    product = models.ForeignKey(
+        "catalog.Product",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="order_items",
+        verbose_name="محصول",
+    )
+    supplier = models.ForeignKey(
+        "suppliers.Supplier",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="order_items",
+        verbose_name="تأمین‌کننده",
+    )
+
+    # --- text snapshot ---
+    product_title = models.CharField(max_length=200, verbose_name="نام محصول")
+    product_slug = models.CharField(
+        max_length=220, blank=True, default="", verbose_name="آدرس محصول"
+    )
+    supplier_name = models.CharField(
+        max_length=100, blank=True, default="", verbose_name="نام تأمین‌کننده"
+    )
+    # The product identifier at the supplier, as it was when the order was
+    # placed — what a future fulfilment flow needs, even if the supply row
+    # changes or disappears later (no FK on purpose).
+    supplier_external_id = models.CharField(
+        max_length=255, blank=True, default="", verbose_name="شناسه محصول نزد تأمین‌کننده"
+    )
+
+    # --- money snapshot (``purchase_price`` may be unknown, like the source) ---
+    purchase_price = models.DecimalField(
+        max_digits=12,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        verbose_name="قیمت خرید از تأمین‌کننده",
+    )
+    unit_price = models.DecimalField(
+        max_digits=12, decimal_places=0, verbose_name="قیمت فروش واحد"
+    )
+    quantity = models.PositiveSmallIntegerField(verbose_name="تعداد")
+    line_total = models.DecimalField(
+        max_digits=14, decimal_places=0, verbose_name="جمع این قلم"
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
+
+    class Meta:
+        ordering = ["id"]
+        verbose_name = "قلم سفارش"
+        verbose_name_plural = "اقلام سفارش"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(quantity__gte=1),
+                name="orders_item_quantity_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(unit_price__gte=0),
+                name="orders_item_unit_price_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=Q(line_total__gte=0),
+                name="orders_item_line_total_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=Q(purchase_price__isnull=True) | Q(purchase_price__gte=0),
+                name="orders_item_purchase_price_non_negative",
+            ),
+            # The stored line total must always match price × quantity.
+            models.CheckConstraint(
+                condition=Q(line_total=F("unit_price") * F("quantity")),
+                name="orders_item_line_total_matches",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.product_title} × {self.quantity}"
