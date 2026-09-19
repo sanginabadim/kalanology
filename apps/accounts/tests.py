@@ -420,3 +420,110 @@ class SecurityTest(OTPBase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "کد تأیید منقضی شده است.")
         self.assertNotIn("_auth_user_id", self.client.session)
+
+
+class GuestCheckoutRedirectTest(OTPBase):
+    """D20 — Guest Cart → Login/OTP → Merge → Checkout (safe ``next``).
+
+    Only ``/checkout/`` is honoured as a post-login destination; everything
+    else falls back to the home page so no open redirect is possible.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.login_url = reverse("accounts:login")
+        self.verify_url = reverse("accounts:verify")
+        self.home_url = reverse("core:home")
+        self.checkout_url = reverse("orders:checkout")
+
+    def _set_session_phone(self):
+        session = self.client.session
+        session["otp_phone"] = PHONE
+        session.save()
+
+    def test_login_keeps_next_to_verify(self):
+        response = self.client.post(
+            f"{self.login_url}?next={self.checkout_url}", {"phone": PHONE}
+        )
+        self.assertRedirects(
+            response, f"{self.verify_url}?next={self.checkout_url}"
+        )
+
+    def test_login_without_next_still_goes_to_verify(self):
+        response = self.client.post(self.login_url, {"phone": PHONE})
+        self.assertRedirects(response, self.verify_url)
+
+    def test_login_ignores_external_next(self):
+        response = self.client.post(
+            f"{self.login_url}?next=https://malicious-site.com",
+            {"phone": PHONE},
+        )
+        self.assertRedirects(response, self.verify_url)
+
+    def test_verify_with_next_redirects_to_checkout(self):
+        self.request_otp()
+        self._set_session_phone()
+        response = self.client.post(
+            f"{self.verify_url}?next={self.checkout_url}",
+            {"phone": PHONE, "code": self.sms_service.last_code},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], self.checkout_url)
+
+    def test_verify_without_next_redirects_home(self):
+        self.request_otp()
+        self._set_session_phone()
+        response = self.client.post(
+            self.verify_url,
+            {"phone": PHONE, "code": self.sms_service.last_code},
+        )
+        self.assertRedirects(response, self.home_url)
+
+    def test_verify_ignores_external_next(self):
+        self.request_otp()
+        self._set_session_phone()
+        response = self.client.post(
+            f"{self.verify_url}?next=https://malicious-site.com",
+            {"phone": PHONE, "code": self.sms_service.last_code},
+        )
+        self.assertRedirects(response, self.home_url)
+
+    def test_verify_preserves_next_when_otp_is_wrong(self):
+        self.request_otp()
+        self._set_session_phone()
+        response = self.client.post(
+            f"{self.verify_url}?next={self.checkout_url}",
+            {"phone": PHONE, "code": "000000"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertContains(response, 'name="next"')
+
+    def test_next_survives_the_round_trip_as_post(self):
+        response = self.client.post(
+            f"{self.login_url}?next={self.checkout_url}", {"phone": PHONE}
+        )
+        verify_target = response["Location"]
+        get_response = self.client.get(verify_target)
+        self.assertContains(get_response, 'name="next"')
+        self.request_otp()
+        post_response = self.client.post(
+            verify_target,
+            {
+                "phone": PHONE,
+                "code": self.sms_service.last_code,
+                "next": self.checkout_url,
+            },
+        )
+        # ``assertRedirects`` would follow ``/checkout/`` into the checkout
+        # view, which itself redirects (empty cart in this redirect-only test).
+        # The 302 target is the real assertion here.
+        self.assertEqual(post_response.status_code, 302)
+        self.assertEqual(post_response["Location"], self.checkout_url)
+
+    def test_authenticated_user_with_next_goes_to_checkout(self):
+        user = User.objects.create_user(phone=PHONE)
+        self.client.force_login(user)
+        response = self.client.get(f"{self.login_url}?next={self.checkout_url}")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], self.checkout_url)

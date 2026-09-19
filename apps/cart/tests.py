@@ -916,6 +916,57 @@ class CartUiTest(CartTestCase):
             for line in response.context["lines"]:
                 line.product.display_image
 
+    def test_guest_with_items_sees_the_checkout_entry_point(self):
+        self.add(quantity=1)
+        response = self.detail()
+        checkout_url = reverse("orders:checkout")
+        login_url = reverse("accounts:login")
+        self.assertContains(response, "ادامه فرآیند خرید")
+        self.assertContains(response, f'{login_url}?next={checkout_url}')
+
+    def test_guest_with_an_empty_cart_sees_no_checkout_entry_point(self):
+        response = self.detail()
+        self.assertNotContains(response, "ادامه فرآیند خرید")
+
+    def test_guest_with_only_unavailable_items_sees_no_checkout_entry_point(self):
+        self.add(quantity=1)
+        self.product.is_active = False
+        self.product.save()
+        response = self.detail()
+        self.assertNotContains(response, "ادامه فرآیند خرید")
+
+    def test_authenticated_user_goes_straight_to_checkout(self):
+        self.client.force_login(make_user(phone="09120000100"))
+        self.add(quantity=1)
+        response = self.detail()
+        checkout_url = reverse("orders:checkout")
+        login_url = reverse("accounts:login")
+        self.assertContains(response, "ادامه فرآیند خرید")
+        self.assertContains(response, f'href="{checkout_url}"')
+        self.assertNotContains(response, f"{login_url}?next=")
+
+    def test_guest_cart_survives_login_and_can_checkout(self):
+        second = make_product(title="محصول دوم مهمان")
+        supplier = make_supplier(name="تأمین‌کننده دوم مهمان")
+        make_supply(second, supplier)
+        self.add(quantity=2)
+        self.add(product=second, quantity=1)
+        login_with_otp(self.client, "09120000101", follow=False)
+        self.assertIn("_auth_user_id", self.client.session)
+        self.assertTrue(
+            CartItem.objects.filter(
+                cart__user__phone="09120000101", product=self.product
+            ).exists()
+        )
+        self.assertTrue(
+            CartItem.objects.filter(
+                cart__user__phone="09120000101", product=second
+            ).exists()
+        )
+        self.assertIsNone(self.client.session.get(CART_SESSION_KEY))
+        response = self.client.get(reverse("orders:checkout"))
+        self.assertEqual(response.status_code, 200)
+
 
 class CartAdminTest(CartTestCase):
     """The debug-oriented cart admin renders."""
