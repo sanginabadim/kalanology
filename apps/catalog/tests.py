@@ -1,5 +1,6 @@
 """Phase 2 tests — catalog models, validation layers, views and formatting."""
 
+import re
 import shutil
 import tempfile
 from decimal import Decimal
@@ -489,6 +490,189 @@ class ProductDetailViewTest(TempMediaMixin, TestCase):
         )
         self.assertContains(response, "قیمت هنوز تعیین نشده")
         self.assertNotContains(response, 'class="price')
+
+
+class ProductGalleryRenderTest(TempMediaMixin, TestCase):
+    """Product detail gallery: tiles, selection state and the zoom Modal.
+
+    The test client does not execute JavaScript, so these tests pin the
+    server-rendered contract (markup, image URLs, order and attributes) that
+    ``static/js/product-gallery.js`` relies on.
+    """
+
+    def setUp(self):
+        self.category = Category.objects.create(name="موبایل")
+        self.product = Product.objects.create(
+            title="گوشی", slug="گوشی", category=self.category
+        )
+
+    def url(self):
+        return reverse("catalog:product_detail", args=[self.product.slug])
+
+    def gallery_html(self, *, reload_product=False):
+        """Return the rendered product page as text."""
+        if reload_product:
+            self.product.refresh_from_db()
+        return self.client.get(self.url()).content.decode()
+
+    def set_main_image(self):
+        """Attach a main image — the gallery contract differs without one."""
+        self.product.main_image = build_image_file("main.jpg")
+        self.product.save(update_fields=["main_image"])
+        self.product.refresh_from_db()
+
+    def add_gallery_image(self, *, sort_order=0, alt_text="", is_active=True):
+        return ProductImage.objects.create(
+            product=self.product,
+            image=build_image_file(),
+            alt_text=alt_text,
+            sort_order=sort_order,
+            is_active=is_active,
+        )
+
+    @staticmethod
+    def tile(image_url, *, current=True, alt=None):
+        """Regex for the ``<button data-gallery-thumb>`` tile wrapping a URL."""
+        pattern = (
+            r'<button[^>]*data-gallery-thumb[^>]*aria-current="%s"'
+            r'[^>]*>\s*<img src="%s"'
+        ) % ("true" if current else "false", re.escape(image_url))
+        if alt is not None:
+            pattern += r'[^>]*alt="%s"' % re.escape(alt)
+        return pattern
+
+    def test_product_without_images_keeps_placeholder_and_has_no_gallery(self):
+        html = self.gallery_html()
+
+        self.assertIn("product-card__placeholder--lg", html)
+        self.assertNotIn("data-gallery-main", html)
+        self.assertNotIn("data-gallery-thumb", html)
+        self.assertNotIn('id="product-gallery-modal"', html)
+
+    def test_main_image_only_renders_zoom_trigger_without_thumbnail_row(self):
+        self.set_main_image()
+        html = self.gallery_html()
+
+        self.assertNotIn("product-card__placeholder--lg", html)
+        self.assertRegex(
+            html,
+            r'data-gallery-main\s+src="%s"'
+            % re.escape(self.product.main_image.url),
+        )
+        self.assertIn('id="product-gallery-modal"', html)
+        # A single picture has nothing to switch to — today's behaviour stays.
+        self.assertNotIn("data-gallery-thumb", html)
+
+    def test_main_image_is_the_first_tile_and_starts_selected(self):
+        self.set_main_image()
+        first = self.add_gallery_image(sort_order=1)
+        second = self.add_gallery_image(sort_order=2)
+        html = self.gallery_html()
+
+        self.assertIn("data-product-gallery", html)
+        self.assertEqual(html.count("data-gallery-thumb"), 3)
+        self.assertRegex(html, self.tile(self.product.main_image.url, current=True))
+        self.assertRegex(html, self.tile(first.image.url, current=False))
+        self.assertRegex(html, self.tile(second.image.url, current=False))
+        # Exactly one tile is announced as the current picture.
+        self.assertEqual(html.count('aria-current="true"'), 1)
+
+        main_position = html.index(self.product.main_image.url)
+        self.assertLess(main_position, html.index(first.image.url))
+        self.assertLess(html.index(first.image.url), html.index(second.image.url))
+
+    def test_gallery_without_main_image_selects_its_first_image(self):
+        first = self.add_gallery_image(sort_order=1)
+        second = self.add_gallery_image(sort_order=2)
+        html = self.gallery_html(reload_product=True)
+
+        self.assertEqual(html.count("data-gallery-thumb"), 2)
+        # ``display_image`` falls back to the first active gallery image.
+        self.assertRegex(
+            html, r'data-gallery-main\s+src="%s"' % re.escape(first.image.url)
+        )
+        self.assertRegex(html, self.tile(first.image.url, current=True))
+        self.assertRegex(html, self.tile(second.image.url, current=False))
+        self.assertEqual(html.count('aria-current="true"'), 1)
+        # Without a main image no "products/main/..." tile may be rendered.
+        self.assertNotIn("products/main/", html)
+
+    def test_inactive_gallery_images_are_not_rendered(self):
+        active = self.add_gallery_image(sort_order=1)
+        inactive = self.add_gallery_image(sort_order=0, is_active=False)
+        html = self.gallery_html()
+
+        # The inactive image sorts first, so only filtering can hide it.
+        self.assertEqual(html.count("data-gallery-thumb"), 1)
+        self.assertIn(active.image.url, html)
+        self.assertNotIn(inactive.image.url, html)
+
+    def test_thumbnails_follow_sort_order(self):
+        late = self.add_gallery_image(sort_order=2)
+        early = self.add_gallery_image(sort_order=1)
+        html = self.gallery_html()
+
+        self.assertLess(html.index(early.image.url), html.index(late.image.url))
+        self.assertRegex(html, self.tile(early.image.url, current=True))
+        self.assertRegex(html, self.tile(late.image.url, current=False))
+
+    def test_thumbnails_are_buttons_carrying_accessibility_attributes(self):
+        self.set_main_image()
+        self.add_gallery_image(sort_order=1)
+        html = self.gallery_html()
+
+        self.assertEqual(
+            html.count(
+                '<button type="button" class="product-gallery__thumb" data-gallery-thumb'
+            ),
+            2,
+        )
+        self.assertIn('aria-label="نمایش تصویر اصلی گوشی"', html)
+        self.assertIn('aria-label="نمایش تصویر ۱ گوشی"', html)
+        # Interaction lives in static/js/product-gallery.js, never inline.
+        self.assertNotIn("onclick", html)
+
+    def test_zoom_modal_markup_and_accessibility(self):
+        self.set_main_image()
+        self.add_gallery_image(sort_order=1)
+        html = self.gallery_html()
+
+        self.assertRegex(html, r'<button[^>]*type="button"[^>]*data-bs-toggle="modal"')
+        self.assertIn('data-bs-target="#product-gallery-modal"', html)
+        self.assertIn('aria-label="نمایش تصویر بزرگ گوشی"', html)
+        self.assertIn("product-gallery__hint", html)
+
+        self.assertIn('id="product-gallery-modal"', html)
+        self.assertIn('aria-labelledby="product-gallery-modal-title"', html)
+        self.assertIn('id="product-gallery-modal-title"', html)
+        self.assertIn('data-bs-dismiss="modal"', html)
+        self.assertIn('aria-label="بستن"', html)
+        self.assertRegex(
+            html,
+            r'id="product-gallery-modal-image"[^>]*\s+src="%s"'
+            % re.escape(self.product.main_image.url),
+        )
+
+    def test_gallery_image_alt_text_is_used_when_provided(self):
+        image = self.add_gallery_image(sort_order=1, alt_text="نمای پشت گوشی")
+        html = self.gallery_html()
+
+        self.assertRegex(
+            html, self.tile(image.image.url, current=True, alt="نمای پشت گوشی")
+        )
+
+    def test_gallery_image_alt_text_falls_back_to_product_title(self):
+        image = self.add_gallery_image(sort_order=1, alt_text="")
+        html = self.gallery_html()
+
+        self.assertRegex(html, self.tile(image.image.url, current=True, alt="گوشی"))
+
+    def test_gallery_script_is_loaded_on_detail_only(self):
+        detail_html = self.gallery_html()
+        self.assertIn("js/product-gallery.js", detail_html)
+
+        listing = self.client.get(reverse("catalog:product_list"))
+        self.assertNotContains(listing, "product-gallery.js")
 
 
 class CategoryViewTest(TestCase):

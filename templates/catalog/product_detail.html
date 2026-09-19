@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% load formatting %}
+{% load static %}
 
 {% block title %}{{ product.title }}{% endblock %}
 
@@ -18,9 +19,15 @@
 </nav>
 
 <div class="row g-4">
-    <div class="col-12 col-lg-6">
+    <div class="col-12 col-lg-6" data-product-gallery>
         {% if product.display_image %}
-        <img src="{{ product.display_image.url }}" alt="{{ product.title }}" class="img-fluid rounded border product-detail__main">
+        <button type="button" class="product-gallery__zoom" data-bs-toggle="modal"
+                data-bs-target="#product-gallery-modal"
+                title="نمایش تصویر بزرگ" aria-label="نمایش تصویر بزرگ {{ product.title }}">
+            <img id="product-gallery-main" data-gallery-main src="{{ product.display_image.url }}"
+                 alt="{{ product.title }}" class="img-fluid rounded border product-detail__main">
+            <span class="product-gallery__hint" aria-hidden="true"><i class="bi bi-arrows-fullscreen"></i></span>
+        </button>
         {% else %}
         <div class="product-card__placeholder product-card__placeholder--lg" aria-hidden="true">
             <i class="bi bi-image"></i>
@@ -29,9 +36,21 @@
 
         {% if product.active_images %}
         <div class="row g-2 mt-1">
+            {% if product.main_image %}
+            <div class="col-3">
+                <button type="button" class="product-gallery__thumb" data-gallery-thumb
+                        aria-current="true" aria-label="نمایش تصویر اصلی {{ product.title }}">
+                    <img src="{{ product.main_image.url }}" alt="{{ product.title }}" loading="lazy">
+                </button>
+            </div>
+            {% endif %}
             {% for image in product.active_images %}
             <div class="col-3">
-                <img src="{{ image.image.url }}" alt="{{ image.alt_text|default:product.title }}" loading="lazy" class="img-fluid rounded border">
+                <button type="button" class="product-gallery__thumb" data-gallery-thumb
+                        aria-current="{% if forloop.first and not product.main_image %}true{% else %}false{% endif %}"
+                        aria-label="نمایش تصویر {{ forloop.counter|persian_digits }} {{ product.title }}">
+                    <img src="{{ image.image.url }}" alt="{{ image.alt_text|default:product.title }}" loading="lazy">
+                </button>
             </div>
             {% endfor %}
         </div>
@@ -85,10 +104,33 @@
     </div>
 </div>
 
+{% if product.display_image %}
+<div class="modal fade" id="product-gallery-modal" tabindex="-1"
+     aria-labelledby="product-gallery-modal-title" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title fs-6" id="product-gallery-modal-title">{{ product.title }}</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="بستن"></button>
+            </div>
+            <div class="modal-body text-center">
+                <img id="product-gallery-modal-image" src="{{ product.display_image.url }}"
+                     alt="{{ product.title }}" class="img-fluid product-gallery__modal-image">
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
 {% if product.description %}
 <section class="mt-4">
     <h2 class="h6">توضیحات</h2>
     <div>{{ product.description|linebreaks }}</div>
 </section>
 {% endif %}
+{% endblock %}
+
+{% block extra_js %}
+{# Gallery interaction is UX only — the images themselves are server-rendered. #}
+<script src="{% static 'js/product-gallery.js' %}"></script>
 {% endblock %}
