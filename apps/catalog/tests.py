@@ -16,6 +16,8 @@ from django.urls import reverse
 from PIL import Image
 
 from apps.core.templatetags.formatting import money, persian_digits
+from apps.suppliers.models import Supplier, SupplierProduct
+from apps.suppliers.tests import make_product, make_supply, make_supplier
 
 from .models import Category, Product, ProductImage
 from .utils import MAX_IMAGE_SIZE_BYTES, validate_image_size
@@ -478,6 +480,9 @@ class ProductDetailViewTest(TempMediaMixin, TestCase):
         self.assertEqual(len(response.context["product"].active_images), 1)
 
     def test_rendered_price_carries_no_currency_unit(self):
+        # The detail page renders the *buyable* price, which needs an effective
+        # supplier; give this product one at the approved setup level.
+        make_supply(self.product, make_supplier(), supplier_cost=Decimal("80"))
         response = self.client.get(self.url())
         self.assertContains(response, "۱۰۰")
         self.assertNotContains(response, "تومان")
@@ -673,6 +678,144 @@ class ProductGalleryRenderTest(TempMediaMixin, TestCase):
 
         listing = self.client.get(reverse("catalog:product_list"))
         self.assertNotContains(listing, "product-gallery.js")
+
+
+class ProductDetailAvailabilityTest(TestCase):
+    """Product detail availability and effective price.
+
+    Buyability comes from the *same* cart business rule
+    (``apps.cart.services.cart.build_line``), so these tests pin the
+    product page against that shared source of truth — no duplicated
+    supplier/price logic is tested here.
+    """
+
+    def setUp(self):
+        self.supplier = make_supplier()
+        self.product = make_product(
+            title="محصول تست", selling_price=Decimal("100000")
+        )
+        self.url = reverse("catalog:product_detail", args=[self.product.slug])
+
+    def supply(self, **kwargs):
+        return make_supply(self.product, self.supplier, **kwargs)
+
+    # --- Availability ------------------------------------------------------
+
+    def test_available_product_shows_buyable_state(self):
+        self.supply()
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "موجود")
+        self.assertContains(response, "<button type=\"submit\"")
+        self.assertNotContains(response, "این محصول در حال حاضر تأمین‌کننده فعالی ندارد")
+        # The cart form is a real POST even when the button is enabled.
+        self.assertContains(response, 'action="{}"'.format(reverse("cart:add")))
+
+    def test_product_without_effective_supplier_disables_add_to_cart(self):
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "این محصول در حال حاضر تأمین‌کننده فعالی ندارد")
+        self.assertContains(response, "disabled")
+        # The form stays a real POST — the disabled button is UX only.
+        self.assertContains(response, 'action="{}"'.format(reverse("cart:add")))
+
+    def test_out_of_stock_supplier_product_disables_add_to_cart(self):
+        self.supply(availability=SupplierProduct.Availability.OUT_OF_STOCK)
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "این محصول در حال حاضر تأمین‌کننده فعالی ندارد")
+        self.assertContains(response, "disabled")
+
+    def test_inactive_supplier_disables_add_to_cart(self):
+        Supplier.objects.filter(pk=self.supplier.pk).update(is_active=False)
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "این محصول در حال حاضر تأمین‌کننده فعالی ندارد")
+        self.assertContains(response, "disabled")
+
+    def test_inactive_supply_row_disables_add_to_cart(self):
+        self.supply(is_active=False)
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "این محصول در حال حاضر تأمین‌کننده فعالی ندارد")
+        self.assertContains(response, "disabled")
+
+    def test_product_without_price_shows_placeholder_and_disabled_button(self):
+        Product.objects.filter(pk=self.product.pk).update(
+            selling_price=None, discount_price=None
+        )
+        self.supply()
+        response = self.client.get(self.url)
+
+        self.assertContains(response, "قیمت هنوز تعیین نشده")
+        self.assertContains(response, "قیمت این محصول هنوز تعیین نشده است")
+        self.assertNotContains(response, 'class="price')
+        self.assertContains(response, "disabled")
+
+    # --- Effective price ---------------------------------------------------
+
+    def test_product_detail_uses_effective_price(self):
+        self.supply()  # no min/max → no clamping
+        html = self.client.get(self.url).content.decode()
+
+        self.assertIn('class="price h5"', html)
+        self.assertIn(money(Decimal("100000")), html)
+
+    def test_product_detail_clamps_price_to_supplier_minimum(self):
+        self.supply(min_selling_price=Decimal("150000"))
+        html = self.client.get(self.url).content.decode()
+
+        self.assertIn(money(Decimal("150000")), html)
+        self.assertNotIn(money(Decimal("100000")), html)
+
+    def test_product_detail_clamps_price_to_supplier_maximum(self):
+        self.supply(max_selling_price=Decimal("80000"))
+        html = self.client.get(self.url).content.decode()
+
+        self.assertIn(money(Decimal("80000")), html)
+        self.assertNotIn(money(Decimal("100000")), html)
+
+    # --- Discount display guard --------------------------------------------
+
+    def test_discount_badge_shown_for_ordinary_discount(self):
+        Product.objects.filter(pk=self.product.pk).update(
+            discount_price=Decimal("80000")
+        )
+        self.supply()  # no min/max → the discounted price survives untouched
+        html = self.client.get(self.url).content.decode()
+
+        self.assertIn(money(Decimal("80000")), html)
+        self.assertIn(money(Decimal("100000")), html)  # old price
+        self.assertIn("تخفیف", html)
+
+    def test_discount_badge_hidden_when_price_is_clamped(self):
+        Product.objects.filter(pk=self.product.pk).update(
+            discount_price=Decimal("80000")
+        )
+        self.supply(min_selling_price=Decimal("120000"))  # clamps 80000 → 120000
+        html = self.client.get(self.url).content.decode()
+
+        self.assertIn(money(Decimal("120000")), html)
+        # A clamped price is not a discount — no old price, no badge.
+        self.assertNotIn("تخفیف", html)
+        self.assertNotIn("price-old", html)
+
+    # --- Query budget ------------------------------------------------------
+
+    def test_product_detail_query_budget(self):
+        self.supply()  # the effective-supplier query must actually run
+        with self.assertNumQueries(4):
+            self.client.get(self.url)
+
+    # --- Gallery accessibility ----------------------------------------------
+
+    def test_gallery_container_has_group_semantics(self):
+        self.product.images.create(image=build_image_file())
+        html = self.client.get(self.url).content.decode()
+
+        self.assertIn('role="group"', html)
+        self.assertIn('aria-label="تصاویر محصول"', html)
+
 
 
 class CategoryViewTest(TestCase):

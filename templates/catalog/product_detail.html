@@ -35,7 +35,7 @@
         {% endif %}
 
         {% if product.active_images %}
-        <div class="row g-2 mt-1">
+        <div class="row g-2 mt-1" role="group" aria-label="تصاویر محصول">
             {% if product.main_image %}
             <div class="col-3">
                 <button type="button" class="product-gallery__thumb" data-gallery-thumb
@@ -68,10 +68,10 @@
         <p class="mb-3">{{ product.short_description }}</p>
         {% endif %}
 
-        <div class="mb-3">
-            {% if product.final_price is not None %}
-            <span class="price h5">{{ product.final_price|money }}</span>
-            {% if product.has_discount %}
+        <div class="mb-2">
+            {% if line.is_available %}
+            <span class="price h5">{{ line.unit_price|money }}</span>
+            {% if product.has_discount and line.unit_price == product.final_price %}
             <span class="price-old ms-2">{{ product.selling_price|money }}</span>
             <span class="badge text-bg-danger ms-1">تخفیف</span>
             {% endif %}
@@ -80,6 +80,14 @@
             {% endif %}
         </div>
 
+        <p class="mb-3 small {% if line.is_available %}text-success{% else %}text-danger{% endif %}">
+            {% if line.is_available %}
+            <i class="bi bi-check-circle" aria-hidden="true"></i> موجود
+            {% else %}
+            <i class="bi bi-x-circle" aria-hidden="true"></i> {{ line.reason }}
+            {% endif %}
+        </p>
+
         <form method="post" action="{% url 'cart:add' %}" class="mb-3">
             {% csrf_token %}
             <input type="hidden" name="product_id" value="{{ product.pk }}">
@@ -87,10 +95,10 @@
                 <div class="col-4 col-sm-3">
                     <label class="form-label small mb-1" for="add-to-cart-quantity">تعداد</label>
                     <input type="number" class="form-control" id="add-to-cart-quantity" name="quantity"
-                           value="1" min="1" max="99" step="1" inputmode="numeric">
+                           value="1" min="1" max="99" step="1" inputmode="numeric" {% if not line.is_available %}disabled{% endif %}>
                 </div>
                 <div class="col-8 col-sm-5">
-                    <button type="submit" class="btn btn-primary w-100">
+                    <button type="submit" class="btn btn-primary w-100" {% if not line.is_available %}disabled{% endif %}>
                         <i class="bi bi-cart-plus" aria-hidden="true"></i> افزودن به سبد خرید
                     </button>
                 </div>

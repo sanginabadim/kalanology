@@ -4,6 +4,8 @@ from django.core.paginator import Paginator
 from django.db.models import F, Prefetch
 from django.shortcuts import get_object_or_404, render
 
+from apps.cart.services.cart import build_line
+
 from .models import Category, Product, ProductImage
 
 PAGE_SIZE = 12
@@ -48,7 +50,14 @@ def product_detail(request, slug):
     # request may be one view behind — acceptable for this phase.
     Product.objects.filter(pk=product.pk).update(views_count=F("views_count") + 1)
 
-    return render(request, "catalog/product_detail.html", {"product": product})
+    # Buyability and the effective price come from the same business rules the
+    # cart uses (one extra query for the effective supplier; the price itself
+    # is read off that supplier row with no further query).
+    line = build_line(product, 1)
+
+    return render(
+        request, "catalog/product_detail.html", {"product": product, "line": line}
+    )
 
 
 def category_list(request):

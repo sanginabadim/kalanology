@@ -105,14 +105,14 @@ footer {
 }
 
 .product-card__placeholder--lg {
-    aspect-ratio: 4 / 3;
+    aspect-ratio: 1 / 1;
     border: 1px solid var(--border-color);
     border-radius: 0.5rem;
 }
 
 .product-detail__main {
     width: 100%;
-    aspect-ratio: 4 / 3;
+    aspect-ratio: 1 / 1;
     object-fit: contain;
     background-color: var(--bg-surface);
 }
