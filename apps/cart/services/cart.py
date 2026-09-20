@@ -52,6 +52,14 @@ class CartError(Exception):
     """A cart operation was refused; ``str(error)`` is a Persian message."""
 
 
+#: Sentinel for :func:`build_line`'s ``supplier_product`` argument: it separates
+#: "the caller did not resolve the supplier — do it here" from "the caller
+#: resolved it and there is none" (``None``). Only the sentinel triggers the
+#: selection query, so a caller that prefetched the candidates pays nothing.
+_UNRESOLVED = object()
+
+
+
 @dataclass(frozen=True)
 class CartLine:
     """One calculated cart row, ready for the template.
@@ -95,16 +103,24 @@ def _image_prefetch(lookup):
     )
 
 
-def build_line(product, quantity):
-    """Calculate one cart row from the product's *current* state."""
-    supplier_product = None
+def build_line(product, quantity, *, supplier_product=_UNRESOLVED):
+    """Calculate one cart row from the product's *current* state.
+
+    ``supplier_product`` is an optional, keyword-only performance hook for
+    read-only list pages: pass the already-selected supply row (or ``None`` when
+    the caller knows there is none) to skip the selection query. Omitting it —
+    the only thing every existing caller does — keeps the original behaviour
+    exactly, including resolving the supplier here.
+    """
     unit_price = None
     reason = ""
 
     if not product.is_active:
+        supplier_product = None
         reason = PRODUCT_INACTIVE_REASON
     else:
-        supplier_product = get_effective_supplier_product(product)
+        if supplier_product is _UNRESOLVED:
+            supplier_product = get_effective_supplier_product(product)
         if supplier_product is None:
             reason = NO_SUPPLIER_REASON
         else:

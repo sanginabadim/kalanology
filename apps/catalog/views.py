@@ -1,10 +1,13 @@
 """Catalog views — public, read-only product and category pages."""
 
+from typing import NamedTuple
+
 from django.core.paginator import Paginator
 from django.db.models import F, Prefetch
 from django.shortcuts import get_object_or_404, render
 
-from apps.cart.services.cart import build_line
+from apps.cart.services.cart import CartLine, build_line
+from apps.suppliers.services.selection import selectable_supplier_products_queryset
 
 from .models import Category, Product, ProductImage
 
@@ -14,10 +17,62 @@ PAGE_SIZE = 12
 PRODUCT_ORDERING = ["-is_featured", "-created_at", "-pk"]
 
 
+class ProductCard(NamedTuple):
+    """One listing card: the product plus the cart's own view of it.
+
+    ``line`` comes from ``apps.cart.services.cart.build_line``, so a card can
+    never advertise a price or a "can buy" state the cart itself would refuse.
+    No pricing or supplier rule is re-implemented here.
+    """
+
+    product: Product
+    line: CartLine
+
+
 def _paginate(request, queryset):
     """Return the requested page (invalid/missing page falls back to page 1)."""
     paginator = Paginator(queryset, PAGE_SIZE)
     return paginator.get_page(request.GET.get("page"))
+
+
+def _card_prefetches():
+    """The prefetches every listing page shares.
+
+    Both cost exactly one query per page (never one per row): the images keep
+    ``Product.display_image`` query-free, and the supply rows are ordered by the
+    selection service itself, so the first element is the effective supplier.
+    """
+    return (
+        Prefetch(
+            "images",
+            queryset=ProductImage.objects.filter(is_active=True).order_by(
+                "sort_order", "id"
+            ),
+            to_attr="active_images",
+        ),
+        Prefetch(
+            "supplier_products",
+            queryset=selectable_supplier_products_queryset(),
+            to_attr="card_candidates",
+        ),
+    )
+
+
+def _cards(products):
+    """Build one :class:`ProductCard` per product, without extra queries."""
+    cards = []
+    for product in products:
+        candidates = getattr(product, "card_candidates", ())
+        supplier_product = candidates[0] if candidates else None
+        cards.append(
+            ProductCard(
+                product,
+                # The supplier was already resolved above, so build_line only
+                # calculates the price from that row — same rules as the cart.
+                build_line(product, 1, supplier_product=supplier_product),
+            )
+        )
+    return cards
 
 
 def product_list(request):
@@ -25,9 +80,16 @@ def product_list(request):
     products = (
         Product.objects.filter(is_active=True)
         .select_related("category")
+        .prefetch_related(*_card_prefetches())
         .order_by(*PRODUCT_ORDERING)
     )
-    return render(request, "catalog/product_list.html", {"page_obj": _paginate(request, products)})
+    page_obj = _paginate(request, products)
+    return render(
+        request,
+        "catalog/product_list.html",
+        {"page_obj": page_obj, "cards": _cards(page_obj.object_list)},
+    )
+
 
 
 def product_detail(request, slug):
@@ -88,14 +150,17 @@ def category_detail(request, slug):
     products = (
         Product.objects.filter(is_active=True, category=category)
         .select_related("category")
+        .prefetch_related(*_card_prefetches())
         .order_by(*PRODUCT_ORDERING)
     )
+    page_obj = _paginate(request, products)
     return render(
         request,
         "catalog/category_detail.html",
         {
             "category": category,
             "children": children,
-            "page_obj": _paginate(request, products),
+            "page_obj": page_obj,
+            "cards": _cards(page_obj.object_list),
         },
     )

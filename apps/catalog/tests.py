@@ -9,14 +9,18 @@ from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models.deletion import ProtectedError
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from PIL import Image
 
+from apps.accounts.models import User
+from apps.cart.services.cart import build_line
 from apps.core.templatetags.formatting import money, persian_digits
 from apps.suppliers.models import Supplier, SupplierProduct
+from apps.suppliers.services.selection import get_effective_supplier_product
 from apps.suppliers.tests import make_product, make_supply, make_supplier
 
 from .models import Category, Product, ProductImage
@@ -936,3 +940,218 @@ class CatalogNavigationTest(TestCase):
         response = self.client.get(reverse("core:home"))
         self.assertContains(response, reverse("catalog:product_list"))
         self.assertContains(response, reverse("catalog:category_list"))
+
+
+class ProductCardConsistencyTest(TestCase):
+    """Phase 8 — listing cards speak the cart's own language.
+
+    The card never judges availability or price itself: every scenario is
+    asserted both on the rendered page and against ``build_line`` (the cart's
+    verdict, with the same effective supplier), so catalog and cart can never
+    drift apart.
+    """
+
+    PRICE = Decimal("100000")
+
+    def setUp(self):
+        self.supplier = make_supplier()
+
+    # -- helpers ------------------------------------------------------------
+    def priced_product(self, **kwargs):
+        kwargs.setdefault("selling_price", self.PRICE)
+        return make_product(**kwargs)
+
+    def card_for(self, product):
+        response = self.client.get(reverse("catalog:product_list"))
+        return next(c for c in response.context["cards"] if c.product == product)
+
+    def assert_matches_cart(self, product, card):
+        """Source-of-truth check: the card must equal the cart's own line."""
+        expected = build_line(
+            product, 1, supplier_product=get_effective_supplier_product(product)
+        )
+        self.assertEqual(card.line.is_available, expected.is_available)
+        self.assertEqual(card.line.unit_price, expected.unit_price)
+        self.assertEqual(card.line.reason, expected.reason)
+        self.assertEqual(card.line.supplier_product, expected.supplier_product)
+
+    # -- scenarios ----------------------------------------------------------
+    def test_available_product_shows_price_and_matches_cart(self):
+        product = self.priced_product()
+        make_supply(product, self.supplier)
+        card = self.card_for(product)
+
+        self.assertTrue(card.line.is_available)
+        self.assertEqual(card.line.unit_price, product.final_price)
+        html = self.client.get(reverse("catalog:product_list")).content.decode()
+        self.assertIn(money(self.PRICE), html)
+        self.assertNotIn("ناموجود", html)
+        self.assert_matches_cart(product, card)
+
+    def test_out_of_stock_supply_is_unavailable_and_unpriced(self):
+        product = self.priced_product()
+        make_supply(
+            product,
+            self.supplier,
+            availability=SupplierProduct.Availability.OUT_OF_STOCK,
+        )
+        card = self.card_for(product)
+
+        self.assertFalse(card.line.is_available)
+        self.assertIsNone(card.line.unit_price)
+        self.assertContains(self.client.get(reverse("catalog:product_list")), "ناموجود")
+        self.assert_matches_cart(product, card)
+
+    def test_product_without_supplier_is_unavailable_and_unpriced(self):
+        product = self.priced_product()
+        card = self.card_for(product)
+
+        self.assertFalse(card.line.is_available)
+        self.assertIsNone(card.line.unit_price)
+        self.assert_matches_cart(product, card)
+
+    def test_supplier_without_effective_price_is_unavailable(self):
+        product = make_product(title="بدون قیمت", selling_price=None)
+        make_supply(product, self.supplier)
+        card = self.card_for(product)
+
+        self.assertFalse(card.line.is_available)
+        self.assertIsNone(card.line.unit_price)
+        self.assert_matches_cart(product, card)
+
+    def test_min_clamped_card_price_equals_effective_price(self):
+        product = self.priced_product(selling_price=Decimal("50000"))
+        make_supply(product, self.supplier, min_selling_price=Decimal("80000"))
+        card = self.card_for(product)
+
+        self.assertTrue(card.line.is_available)
+        self.assertEqual(card.line.unit_price, Decimal("80000"))
+        self.assert_matches_cart(product, card)
+
+    def test_max_clamped_card_price_equals_effective_price(self):
+        product = self.priced_product(selling_price=Decimal("200000"))
+        make_supply(product, self.supplier, max_selling_price=Decimal("150000"))
+        card = self.card_for(product)
+
+        self.assertTrue(card.line.is_available)
+        self.assertEqual(card.line.unit_price, Decimal("150000"))
+        self.assert_matches_cart(product, card)
+
+    def test_discount_without_clamp_keeps_old_price_and_badge(self):
+        product = self.priced_product(discount_price=Decimal("80000"))
+        make_supply(product, self.supplier)
+        card = self.card_for(product)
+
+        self.assertTrue(card.line.is_available)
+        self.assertEqual(card.line.unit_price, Decimal("80000"))
+        html = self.client.get(reverse("catalog:product_list")).content.decode()
+        self.assertIn(money(Decimal("80000")), html)
+        self.assertIn("price-old", html)
+        self.assertIn("تخفیف", html)
+        self.assert_matches_cart(product, card)
+
+    def test_clamped_discount_hides_old_price_and_badge(self):
+        product = self.priced_product(discount_price=Decimal("80000"))
+        make_supply(product, self.supplier, min_selling_price=Decimal("120000"))
+        card = self.card_for(product)
+
+        self.assertTrue(card.line.is_available)
+        self.assertEqual(card.line.unit_price, Decimal("120000"))
+        # A clamped price is not a discount — no old price, no badge.
+        self.assertNotIn("price-old", self.client.get(
+            reverse("catalog:product_list")
+        ).content.decode())
+        self.assertNotIn("تخفیف", self.client.get(
+            reverse("catalog:product_list")
+        ).content.decode())
+        self.assert_matches_cart(product, card)
+
+    def test_inactive_product_is_not_listed(self):
+        product = self.priced_product(is_active=False)
+        make_supply(product, self.supplier)
+        response = self.client.get(reverse("catalog:product_list"))
+
+        self.assertNotContains(response, product.title)
+        self.assertEqual(
+            [c.product for c in response.context["cards"] if c.product == product], []
+        )
+
+    def test_supplier_price_range_only_clamps_never_widens(self):
+        """Inside the announced window the product's own price is kept as-is."""
+        product = self.priced_product()
+        make_supply(
+            product,
+            self.supplier,
+            min_selling_price=Decimal("90000"),
+            max_selling_price=Decimal("110000"),
+        )
+        card = self.card_for(product)
+
+        self.assertTrue(card.line.is_available)
+        self.assertEqual(card.line.unit_price, self.PRICE)
+        self.assert_matches_cart(product, card)
+
+    # -- query regression ---------------------------------------------------
+    def test_listing_queries_do_not_grow_with_products(self):
+        for index in range(3):
+            product = self.priced_product(title=f"کالا {index}")
+            make_supply(product, self.supplier)
+        url = reverse("catalog:product_list")
+        with CaptureQueriesContext(connection) as base_ctx:
+            self.client.get(url)
+
+        for index in range(3, 9):
+            product = self.priced_product(title=f"کالا {index}")
+            make_supply(product, self.supplier)
+        with CaptureQueriesContext(connection) as grown_ctx:
+            self.client.get(url)
+
+        # Prefetches keep the cost flat: images and supplier candidates are
+        # one query per page, never one per product.
+        self.assertEqual(len(grown_ctx), len(base_ctx))
+
+
+class NavbarMyOrdersTest(TestCase):
+    """Phase 8 — the shared navbar links authenticated users to their orders."""
+
+    def test_authenticated_user_sees_my_orders_link(self):
+        user = User.objects.create_user(phone="09120000001")
+        self.client.force_login(user)
+        response = self.client.get(reverse("catalog:product_list"))
+
+        self.assertContains(response, reverse("orders:order_list"))
+        self.assertContains(response, "سفارش‌های من")
+
+    def test_anonymous_user_does_not_see_my_orders_link(self):
+        response = self.client.get(reverse("catalog:product_list"))
+
+        self.assertNotContains(response, reverse("orders:order_list"))
+        self.assertNotContains(response, "سفارش‌های من")
+
+    def test_my_orders_link_costs_no_extra_queries(self):
+        """The link is static markup: rendering it never touches the orders table.
+
+        Authentication itself adds a fixed overhead (session, user, cart link),
+        which is asserted below as a constant — the *link* must not query
+        orders per request.
+        """
+        url = reverse("catalog:product_list")
+        with CaptureQueriesContext(connection) as anonymous_ctx:
+            self.client.get(url)
+
+        user = User.objects.create_user(phone="09120000001")
+        self.client.force_login(user)
+        with CaptureQueriesContext(connection) as authenticated_ctx:
+            self.client.get(url)
+
+        # Fixed auth overhead (session + user + cart count) — nothing orders-related.
+        self.assertFalse(
+            any("orders_order" in q["sql"] for q in authenticated_ctx),
+            authenticated_ctx.captured_queries,
+        )
+        # And the overhead is constant, never per-row.
+        self.assertEqual(
+            len(authenticated_ctx),
+            len(anonymous_ctx) + 3,
+            authenticated_ctx.captured_queries,
+        )

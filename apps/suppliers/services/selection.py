@@ -25,16 +25,21 @@ from django.db.models import F
 from ..models import SupplierProduct
 
 
-def selectable_supplier_products(product):
-    """Return ``product``'s valid supply channels, best first.
+def selectable_supplier_products_queryset():
+    """Every *selectable* supply row, best first — unfiltered by product.
 
-    Public because the ordering rule is worth inspecting and testing on its
-    own; normal callers just need :func:`get_effective_supplier_product`.
+    The single definition of "which rows may win and in what order". The
+    per-product helper below is just this queryset narrowed to one product, and
+    list pages prefetch it (``Prefetch(..., to_attr=...)``) so that a page of
+    products costs one query instead of one per product — with exactly the same
+    rules, never a second copy of them.
+
+    Callers that prefetch it must read the *first* row of the list, which is the
+    same row :func:`get_effective_supplier_product` would return.
     """
     return (
         SupplierProduct.objects.select_related("supplier", "product")
         .filter(
-            product=product,
             is_active=True,
             availability=SupplierProduct.Availability.AVAILABLE,
             supplier__is_active=True,
@@ -45,6 +50,16 @@ def selectable_supplier_products(product):
             "pk",
         )
     )
+
+
+def selectable_supplier_products(product):
+    """Return ``product``'s valid supply channels, best first.
+
+    Public because the ordering rule is worth inspecting and testing on its
+    own; normal callers just need :func:`get_effective_supplier_product`.
+    """
+    return selectable_supplier_products_queryset().filter(product=product)
+
 
 
 def get_effective_supplier_product(product):
