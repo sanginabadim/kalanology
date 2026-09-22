@@ -242,3 +242,216 @@ footer {
     height: auto;
     object-fit: contain;
 }
+
+/* --------------------------------------------------------------------------
+   Kalanology UI shell (Phase 9-B) — branding, header, footer, contact page.
+   Colors come from the theme variables above; logical properties keep RTL.
+   -------------------------------------------------------------------------- */
+/* JPEG logo has no transparency, so it sits on a fixed light surface that
+   works identically in light and dark themes. Height only — never stretched. */
+.brand-logo {
+    display: block;
+    block-size: 2.75rem;
+    inline-size: auto;
+    padding: 0.125rem 0.25rem;
+    border-radius: 0.5rem;
+    background-color: #F8FAFC;
+    object-fit: contain;
+}
+
+.brand-logo--footer {
+    block-size: 3.25rem;
+}
+
+.contact-list li + li {
+    margin-block-start: 0.375rem;
+}
+
+.contact-list a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    text-decoration: none;
+}
+
+.contact-list a:hover,
+.contact-list a:focus-visible {
+    color: var(--brand-primary-dark);
+}
+
+.footer-divider {
+    border-color: var(--border-color);
+    opacity: 1;
+}
+
+/* Long Persian phone numbers stay LTR and never wrap awkwardly. */
+.user-phone {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+/* --------------------------------------------------------------------------
+   Phase 9-C — UI/UX polish. All colors come from the theme variables;
+   logical properties keep RTL; nothing here touches business markup.
+   -------------------------------------------------------------------------- */
+/* One radius for cards, buttons, inputs and thumbnails. */
+:root,
+[data-bs-theme="light"],
+[data-bs-theme="dark"] {
+    --bs-border-radius: 0.5rem;
+}
+
+/* Typography hierarchy (Vazirmatn stays untouched). */
+body {
+    line-height: 1.8;
+}
+
+h1,
+h2,
+h3 {
+    font-weight: 700;
+}
+
+/* Brand-consistent primary buttons (was Bootstrap's default blue). */
+.btn-primary {
+    --bs-btn-color: #ffffff;
+    --bs-btn-bg: var(--brand-primary);
+    --bs-btn-border-color: var(--brand-primary);
+    --bs-btn-hover-color: #ffffff;
+    --bs-btn-hover-bg: var(--brand-primary-dark);
+    --bs-btn-hover-border-color: var(--brand-primary-dark);
+    --bs-btn-active-color: #ffffff;
+    --bs-btn-active-bg: var(--brand-primary-dark);
+    --bs-btn-active-border-color: var(--brand-primary-dark);
+}
+
+/* Clear keyboard focus everywhere, using the brand color. */
+a:focus-visible,
+.btn:focus-visible,
+.form-control:focus-visible,
+.navbar-toggler:focus-visible {
+    outline: 2px solid var(--brand-primary);
+    outline-offset: 2px;
+}
+
+/* Navbar depth: a whisper of shadow separates it from the page when sticky. */
+.navbar {
+    box-shadow: 0 1px 4px rgb(0 0 0 / 6%);
+}
+
+/* Product cards: unified surface, soft shadow, subtle hover lift. */
+.product-card {
+    transition: transform 150ms ease, box-shadow 150ms ease;
+}
+
+.product-card:hover,
+.product-card:focus-within {
+    transform: translateY(-2px);
+    box-shadow: 0 0.25rem 0.75rem rgb(0 0 0 / 8%);
+}
+
+/* Price hierarchy: current price in brand color; old price demoted. */
+.price {
+    color: var(--brand-primary-dark);
+    font-weight: 700;
+}
+
+.price-old {
+    opacity: 0.75;
+    font-size: 0.875em;
+}
+
+/* Product detail: a quiet block that anchors price + availability. */
+.product-detail__price-block {
+    display: inline-block;
+    padding: 0.75rem 1rem;
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+    background-color: var(--bg-surface);
+}
+
+.product-detail__price-block .price {
+    font-size: 1.5rem;
+}
+
+/* Cart: the payable total outranks everything around it. */
+.cart-summary-total {
+    font-size: 1.4rem;
+    color: var(--brand-primary-dark);
+}
+
+/* Cart line image keeps a tidy square; the product is never distorted. */
+.cart-item__image {
+    inline-size: 100%;
+    aspect-ratio: 1 / 1;
+    object-fit: contain;
+    background-color: var(--bg-surface);
+}
+
+/* Floating theme toggle (same button, same id — placement only). */
+.theme-fab {
+    position: fixed;
+    inset-inline-end: 1rem;
+    inset-block-end: 1rem;
+    z-index: 1030; /* above content, below Bootstrap modals (1055). */
+}
+
+.theme-fab .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 2.75rem; /* 44px touch target */
+    block-size: 2.75rem;
+    padding: 0;
+    font-size: 1.25rem;
+    border-radius: 50%;
+    background-color: var(--bg-surface);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+    box-shadow: 0 0.125rem 0.5rem rgb(0 0 0 / 12%);
+}
+
+.theme-fab .btn:hover {
+    color: var(--brand-primary-dark);
+    border-color: var(--brand-primary-dark);
+}
+
+/* Footer: clearer separation between stacked sections on mobile. */
+@media (max-width: 767.98px) {
+    footer .col-12 + .col-12 {
+        padding-block-start: 0.75rem;
+        margin-block-start: 0.75rem;
+        border-block-start: 1px solid var(--border-color);
+    }
+}
+
+/* ===== Phase 10 — Product user reviews ===== */
+.review-list {
+    display: grid;
+    gap: 0.75rem;
+}
+
+.review-item {
+    padding: 0.75rem 1rem;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+}
+
+/* The visitor's own review stands out slightly from the other reviews. */
+.review-item--own {
+    border-color: var(--brand-primary);
+}
+
+.review-body {
+    white-space: pre-line; /* plain newlines stay visible; text is escaped */
+    overflow-wrap: anywhere; /* long payloads can never widen the page */
+}
+
+.review-badge {
+    --bs-badge-color: var(--brand-primary-dark);
+}
+
+.review-form textarea {
+    min-block-size: 6rem;
+}

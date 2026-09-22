@@ -4,7 +4,7 @@ from django.contrib import admin
 
 from apps.suppliers.admin import ProductSupplyInline
 
-from .models import Category, Product, ProductImage
+from .models import Category, Product, ProductImage, ProductReview
 
 
 @admin.register(Category)
@@ -50,3 +50,31 @@ class ProductAdmin(admin.ModelAdmin):
     readonly_fields = ("views_count", "created_at", "updated_at")
     list_select_related = ("category",)
     inlines = (ProductImageInline, ProductSupplyInline)
+
+
+@admin.register(ProductReview)
+class ProductReviewAdmin(admin.ModelAdmin):
+    """Read/delete admin for reviews — no moderation workflow by design."""
+
+    list_display = (
+        "user",
+        "product",
+        "short_body",
+        "is_verified_purchase",
+        "created_at",
+    )
+    list_filter = ("is_verified_purchase", "created_at")
+    search_fields = ("product__title", "user__phone")
+    readonly_fields = (
+        "user",
+        "product",
+        "is_verified_purchase",
+        "created_at",
+        "updated_at",
+    )
+    list_select_related = ("user", "product")
+
+    @admin.display(description="متن نظر")
+    def short_body(self, obj):
+        """Short preview of the review body for the changelist (autoescaped)."""
+        return obj.body[:60]

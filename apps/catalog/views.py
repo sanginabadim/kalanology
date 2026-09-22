@@ -1,20 +1,34 @@
-"""Catalog views — public, read-only product and category pages."""
+"""Catalog views — public pages, plus the authenticated review mutations."""
 
 from typing import NamedTuple
 
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
+from django.db import IntegrityError
 from django.db.models import F, Prefetch
-from django.shortcuts import get_object_or_404, render
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_POST
 
 from apps.cart.services.cart import CartLine, build_line
+from apps.orders.models import OrderItem
 from apps.suppliers.services.selection import selectable_supplier_products_queryset
 
-from .models import Category, Product, ProductImage
+from .forms import ReviewForm
+from .models import Category, Product, ProductImage, ProductReview
 
 PAGE_SIZE = 12
 
 # Newest first, with featured products on top; "-pk" keeps ordering stable.
 PRODUCT_ORDERING = ["-is_featured", "-created_at", "-pk"]
+
+# Reviews shown on the product page (pagination is a documented future item).
+REVIEW_DISPLAY_LIMIT = 10
+
+# Order statuses that prove a real purchase for the verified badge. Kept as
+# plain strings to avoid importing anything from the orders domain — these are
+# exactly the persisted values of Order.Status.
+VERIFIED_PURCHASE_STATUSES = ["paid", "processing", "shipped", "delivered"]
 
 
 class ProductCard(NamedTuple):
@@ -117,9 +131,92 @@ def product_detail(request, slug):
     # is read off that supplier row with no further query).
     line = build_line(product, 1)
 
-    return render(
-        request, "catalog/product_detail.html", {"product": product, "line": line}
+    # Latest reviews, authors joined (no N+1). Anonymous visitors see the list.
+    reviews = (
+        ProductReview.objects.filter(product=product)
+        .select_related("user")[:REVIEW_DISPLAY_LIMIT]
     )
+    # Only authenticated users get the "own review / form" logic — exactly one
+    # of the two is truthy for a logged-in user thanks to the unique constraint.
+    user_review = None
+    if request.user.is_authenticated:
+        user_review = ProductReview.objects.filter(
+            product=product, user=request.user
+        ).first()
+
+    return render(
+        request,
+        "catalog/product_detail.html",
+        {
+            "product": product,
+            "line": line,
+            "reviews": reviews,
+            "user_review": user_review,
+            "review_form": ReviewForm(),
+        },
+    )
+
+
+@login_required
+@require_POST
+def product_review_create(request, slug):
+    """Create the user's single review for a product (POST-only, PRG).
+
+    ``user`` and ``product`` are set server-side only; the verified-purchase
+    badge is computed exactly once — here, at creation — with one ``exists()``
+    query, and is never recomputed while pages render.
+    """
+    product = get_object_or_404(Product, slug=slug, is_active=True)
+    form = ReviewForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, form.errors.as_text())
+        return redirect("catalog:product_detail", slug=product.slug)
+
+    # IntegrityError-safe duplicate handling: the unique constraint remains the
+    # source of truth, so a race or a double submit ends as one clean message.
+    already = ProductReview.objects.filter(
+        product=product, user=request.user
+    ).exists()
+    if already:
+        messages.error(request, "شما قبلاً برای این محصول نظر ثبت کرده‌اید.")
+        return redirect("catalog:product_detail", slug=product.slug)
+
+    verified = OrderItem.objects.filter(
+        order__user=request.user,
+        order__status__in=VERIFIED_PURCHASE_STATUSES,
+        product=product,
+    ).exists()
+    try:
+        ProductReview.objects.create(
+            user=request.user,
+            product=product,
+            body=form.cleaned_data["body"],
+            is_verified_purchase=verified,
+        )
+    except IntegrityError:
+        messages.error(request, "شما قبلاً برای این محصول نظر ثبت کرده‌اید.")
+        return redirect("catalog:product_detail", slug=product.slug)
+
+    messages.success(request, "نظر شما با موفقیت ثبت شد. سپاس از همراهی شما.")
+    return redirect("catalog:product_detail", slug=product.slug)
+
+
+@login_required
+@require_POST
+def review_delete(request, review_id):
+    """Delete the user's own review (POST-only; ownership enforced in SQL).
+
+    Filtering by ``user=request.user`` inside the queryset means another
+    user's review is indistinguishable from a missing one: both yield 404, so
+    enumeration/IDOR leaks nothing. Deletion is a hard delete.
+    """
+    review = get_object_or_404(
+        ProductReview.objects.filter(pk=review_id, user=request.user)
+    )
+    product_slug = review.product.slug
+    review.delete()
+    messages.success(request, "نظر شما حذف شد.")
+    return redirect("catalog:product_detail", slug=product_slug)
 
 
 def category_list(request):

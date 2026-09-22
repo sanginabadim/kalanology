@@ -11,8 +11,9 @@ register = template.Library()
 ENGLISH_DIGITS = "0123456789"
 PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
 
-# Phase 2 deliberately renders NO currency unit (currency is an open decision).
-# When that decision is made, this is the single place to add the suffix.
+# Phase 2 deliberately rendered NO currency unit. The product decision has
+# since changed (Phase 9-C): prices carry the Persian word «تومان» — appended
+# here, the single presentation point shared by every price in the UI.
 DIGIT_TRANSLATION = str.maketrans(ENGLISH_DIGITS, PERSIAN_DIGITS)
 
 
@@ -26,10 +27,13 @@ def persian_digits(value):
 
 @register.filter
 def money(value):
-    """Format a price with thousands separators and Persian digits.
+    """Format a price with thousands separators, Persian digits and «تومان».
 
-    No currency unit is appended on purpose — see the note above.
+    The currency unit is appended here so every rendered price — product
+    cards, product detail, cart, checkout, orders — stays consistent without
+    any template touching the unit itself. Presentation only: the underlying
+    value is never modified.
     """
     if value is None or value == "":
         return ""
-    return persian_digits(f"{value:,}")
+    return f"{persian_digits(f'{value:,}')} تومان"

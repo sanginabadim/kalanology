@@ -5,10 +5,13 @@ is pure catalog data (title, category, prices) and never holds
 supplier-specific fields such as supplier sku, supplier price or stock.
 """
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator
 from django.db import models
 from django.db.models import F, Q
+from django.db.models.functions import Length
+from django.db.models.lookups import GreaterThanOrEqual, LessThanOrEqual
 
 from .utils import (
     ALLOWED_IMAGE_EXTENSIONS,
@@ -279,3 +282,86 @@ class ProductImage(models.Model):
 
     def __str__(self):
         return f"{self.product.title} — {self.pk}"
+
+
+# Review body limits, shared by the model constraint, the form and the tests so
+# the rule can never drift between the layers.
+MIN_REVIEW_BODY_LENGTH = 5
+MAX_REVIEW_BODY_LENGTH = 2000
+
+
+class ProductReview(models.Model):
+    """A public, text-only review written by an authenticated customer.
+
+    Reviews belong to the catalog domain (a review without its product has no
+    meaning) and are published directly: there is no moderation state, no
+    rating, and no soft delete. ``is_verified_purchase`` is decided exactly once
+    — when the review is created — from the author's order history; it is never
+    recomputed while a page is rendered.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="product_reviews",
+        verbose_name="کاربر",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="reviews",
+        verbose_name="محصول",
+    )
+    body = models.TextField(verbose_name="متن نظر")
+    is_verified_purchase = models.BooleanField(
+        default=False, verbose_name="خریدار تأییدشده"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="به‌روزرسانی شده")
+
+    class Meta:
+        # Newest first; "-pk" keeps the order deterministic for equal timestamps.
+        ordering = ["-created_at", "-pk"]
+        verbose_name = "نظر محصول"
+        verbose_name_plural = "نظرات محصول"
+        constraints = [
+            # One review per user per product, enforced by the database itself
+            # (not merely by the create view).
+            models.UniqueConstraint(
+                fields=["user", "product"],
+                name="catalog_review_unique_per_user_product",
+            ),
+            # Real integrity for the length rule. Written with expressions
+            # because Django does not register the ``length`` lookup for
+            # ``TextField`` (so ``Q(body__length__gte=...)`` cannot be used);
+            # this form yields the same CHECK constraint and additionally lets
+            # ``validate()`` catch violations in Python.
+            models.CheckConstraint(
+                condition=GreaterThanOrEqual(Length("body"), MIN_REVIEW_BODY_LENGTH)
+                & LessThanOrEqual(Length("body"), MAX_REVIEW_BODY_LENGTH),
+                name="catalog_review_body_length",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["product", "-created_at"],
+                name="catalog_rev_prod_created_idx",
+            ),
+        ]
+
+    @property
+    def author_display(self):
+        """A minimal public label for the author — never the full phone number.
+
+        ``user`` is always fetched with ``select_related("user")`` on the
+        review listing, so this costs no extra query.
+        """
+        phone = self.user.phone
+        if len(phone) >= 7:
+            return f"{phone[:4]}***{phone[-3:]}"
+        return "کاربر کالانولوژی"
+
+    def __str__(self):
+        # ``user_id``/``product_id`` avoid an extra query when this is called
+        # from the admin changelist.
+        return f"{self.body[:40]} — {self.user_id}@{self.product_id}"

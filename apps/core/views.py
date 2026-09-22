@@ -8,6 +8,11 @@ def home(request):
     return render(request, "home.html")
 
 
+def contact(request):
+    """Public contact page (static content only — no model/form/query)."""
+    return render(request, "core/contact.html")
+
+
 def handler404(request, exception):
     """Custom 404 page (templates/errors/404.html)."""
     return render(request, "errors/404.html", status=404)

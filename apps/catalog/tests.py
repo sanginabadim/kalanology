@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from PIL import Image
@@ -23,7 +23,7 @@ from apps.suppliers.models import Supplier, SupplierProduct
 from apps.suppliers.services.selection import get_effective_supplier_product
 from apps.suppliers.tests import make_product, make_supply, make_supplier
 
-from .models import Category, Product, ProductImage
+from .models import Category, Product, ProductImage, ProductReview
 from .utils import MAX_IMAGE_SIZE_BYTES, validate_image_size
 
 
@@ -483,13 +483,14 @@ class ProductDetailViewTest(TempMediaMixin, TestCase):
         response = self.client.get(self.url())
         self.assertEqual(len(response.context["product"].active_images), 1)
 
-    def test_rendered_price_carries_no_currency_unit(self):
+    def test_rendered_price_carries_the_persian_currency_unit(self):
+        # Phase 9-C decision: prices render with «تومان» (never «ریال»).
         # The detail page renders the *buyable* price, which needs an effective
         # supplier; give this product one at the approved setup level.
         make_supply(self.product, make_supplier(), supplier_cost=Decimal("80"))
         response = self.client.get(self.url())
         self.assertContains(response, "۱۰۰")
-        self.assertNotContains(response, "تومان")
+        self.assertContains(response, "تومان")
         self.assertNotContains(response, "ریال")
 
     def test_product_without_price_shows_placeholder_instead_of_zero(self):
@@ -808,7 +809,9 @@ class ProductDetailAvailabilityTest(TestCase):
 
     def test_product_detail_query_budget(self):
         self.supply()  # the effective-supplier query must actually run
-        with self.assertNumQueries(4):
+        # Phase 10 added the review section: the review list (authors joined)
+        # is exactly one extra query — never one per review row.
+        with self.assertNumQueries(5):
             self.client.get(self.url)
 
     # --- Gallery accessibility ----------------------------------------------
@@ -920,16 +923,17 @@ class FormattingFilterTest(SimpleTestCase):
     def test_persian_digits_returns_empty_string_for_none(self):
         self.assertEqual(persian_digits(None), "")
 
-    def test_money_uses_thousands_separator_and_persian_digits(self):
-        self.assertEqual(money(Decimal("1250000")), "۱,۲۵۰,۰۰۰")
+    def test_money_uses_thousands_separator_persian_digits_and_toman(self):
+        self.assertEqual(money(Decimal("1250000")), "۱,۲۵۰,۰۰۰ تومان")
 
     def test_money_returns_empty_string_for_missing_price(self):
         self.assertEqual(money(None), "")
         self.assertEqual(money(""), "")
 
-    def test_money_never_appends_a_currency_unit(self):
+    def test_money_appends_only_the_persian_toman_unit(self):
         formatted = money(Decimal("1000"))
-        for unit in ("تومان", "ریال", "IRT", "IRR"):
+        self.assertIn("تومان", formatted)
+        for unit in ("ریال", "IRT", "IRR"):
             self.assertNotIn(unit, formatted)
 
 
@@ -1155,3 +1159,413 @@ class NavbarMyOrdersTest(TestCase):
             len(anonymous_ctx) + 3,
             authenticated_ctx.captured_queries,
         )
+
+
+
+# =========================================================================
+# Phase 10 — Product user reviews
+# =========================================================================
+
+REVIEW_TEXT = "محصول خیلی خوبی بود و راضی بودم."
+
+
+def make_order_with_product(user, product, status):
+    """Create an order (bypassing checkout) whose single item points at product."""
+    from apps.orders.models import Order, OrderItem
+
+    order = Order.objects.create(
+        user=user,
+        number=f"TMP-{user.pk}-{product.pk}-{status}",
+        full_name="علی رضایی",
+        phone="09123456789",
+        province="تهران",
+        city="تهران",
+        address="خیابان آزادی، پلاک ۵",
+        items_total=Decimal("1000000"),
+        total_price=Decimal("1000000"),
+        status=status,
+    )
+    OrderItem.objects.create(
+        order=order,
+        product=product,
+        product_title=product.title,
+        unit_price=Decimal("1000000"),
+        quantity=1,
+        line_total=Decimal("1000000"),
+    )
+    return order
+
+
+class ProductReviewModelTest(TestCase):
+    """Model layer: defaults, author masking and the database constraints."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(phone="09123456789")
+        self.product = make_product(title="محصول نظر")
+        self.review = ProductReview.objects.create(
+            user=self.user, product=self.product, body=REVIEW_TEXT
+        )
+
+    def test_defaults_and_str(self):
+        self.assertFalse(self.review.is_verified_purchase)
+        self.assertIn(REVIEW_TEXT[:40], str(self.review))
+
+    def test_author_display_masks_the_phone_number(self):
+        self.assertEqual(self.review.author_display, "0912***789")
+
+    def test_author_display_never_leaks_the_full_phone(self):
+        self.assertNotIn("09123456789", self.review.author_display)
+
+    def test_unique_constraint_rejects_a_second_review_same_product(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ProductReview.objects.create(
+                    user=self.user, product=self.product, body="نظر دوم متفاوت"
+                )
+
+    def test_user_can_review_a_different_product(self):
+        other = make_product(title="محصول دیگر")
+        ProductReview.objects.create(user=self.user, product=other, body=REVIEW_TEXT)
+        self.assertEqual(self.user.product_reviews.count(), 2)
+
+    def test_body_below_minimum_is_rejected_by_the_database(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ProductReview.objects.create(
+                    user=self.user, product=make_product(title="کوتاه"), body="abcd"
+                )
+
+    def test_body_above_maximum_is_rejected_by_the_database(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ProductReview.objects.create(
+                    user=self.user, product=make_product(title="بلند"), body="ا" * 2001
+                )
+
+    def test_boundary_lengths_are_accepted(self):
+        ProductReview.objects.create(
+            user=self.user, product=make_product(title="حداقل"), body="ا" * 5
+        )
+        ProductReview.objects.create(
+            user=self.user, product=make_product(title="حداکثر"), body="ب" * 2000
+        )
+        self.assertEqual(self.user.product_reviews.count(), 3)
+
+    def test_deleting_the_product_cascades_the_reviews(self):
+        self.product.delete()
+        self.assertEqual(ProductReview.objects.count(), 0)
+
+    def test_user_deletion_is_protected(self):
+        from django.db.models import ProtectedError
+
+        with self.assertRaises(ProtectedError):
+            self.user.delete()
+
+
+class ReviewFormTest(TestCase):
+    """Form layer: trimming, boundaries and Persian error messages.
+
+    A plain ``TestCase`` (not ``SimpleTestCase``): Django's ``ModelForm``
+    validation runs ``validate_constraints()``, which issues a database query —
+    the expression-based body-length constraint is checked in SQL.
+    """
+
+    def _form(self, body):
+        from .forms import ReviewForm
+
+        return ReviewForm(data={"body": body})
+
+    def test_whitespace_only_is_invalid(self):
+        self.assertFalse(self._form("     ").is_valid())
+
+    def test_empty_is_invalid(self):
+        self.assertFalse(self._form("").is_valid())
+
+    def test_below_minimum_is_invalid(self):
+        self.assertFalse(self._form("abcd").is_valid())
+
+    def test_exact_minimum_is_valid(self):
+        form = self._form("abcde")
+        self.assertTrue(form.is_valid(), form.errors)
+
+    def test_exact_maximum_is_valid(self):
+        form = self._form("ا" * 2000)
+        self.assertTrue(form.is_valid(), form.errors)
+
+    def test_above_maximum_is_invalid(self):
+        self.assertFalse(self._form("ا" * 2001).is_valid())
+
+    def test_value_is_trimmed(self):
+        form = self._form("   متن معتبر است   ")
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["body"], "متن معتبر است")
+
+    def test_errors_are_persian(self):
+        errors = self._form("ab").errors
+        self.assertIn("حداقل", errors["body"][0])
+
+    def test_only_body_is_a_form_field(self):
+        from .forms import ReviewForm
+
+        self.assertEqual(list(ReviewForm.base_fields), ["body"])
+
+
+class ReviewViewTest(TestCase):
+    """HTTP layer: auth, POST-only, ownership, XSS and the product page UI."""
+
+    def setUp(self):
+        self.product = make_product(title="محصول صفحه", slug="reviewed")
+        self.author = User.objects.create_user(phone="09123456789")
+        self.stranger = User.objects.create_user(phone="09120000002")
+        self.detail_url = reverse("catalog:product_detail", kwargs={"slug": "reviewed"})
+        self.create_url = reverse(
+            "catalog:product_review_create", kwargs={"slug": "reviewed"}
+        )
+
+    def _review_for(self, user, product=None, **kwargs):
+        body = kwargs.pop("body", REVIEW_TEXT)
+        return ProductReview.objects.create(
+            user=user, product=product or self.product, body=body, **kwargs
+        )
+
+    # --- authentication -----------------------------------------------------
+
+    def test_anonymous_create_is_redirected_to_login(self):
+        response = self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/accounts/", response.url)
+
+    def test_anonymous_cannot_create_a_review(self):
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertEqual(ProductReview.objects.count(), 0)
+
+    def test_authenticated_create_succeeds_with_a_message(self):
+        self.client.force_login(self.author)
+        response = self.client.post(self.create_url, {"body": REVIEW_TEXT}, follow=True)
+        self.assertEqual(ProductReview.objects.count(), 1)
+        messages = [str(m) for m in response.context["messages"]]
+        self.assertTrue(any("ثبت شد" in m for m in messages))
+
+    # --- POST-only ------------------------------------------------------------
+
+    def test_get_on_create_is_not_allowed(self):
+        self.client.force_login(self.author)
+        response = self.client.get(self.create_url)
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(ProductReview.objects.count(), 0)
+
+    def test_get_on_delete_is_not_allowed(self):
+        review = self._review_for(self.author)
+        self.client.force_login(self.author)
+        response = self.client.get(
+            reverse("catalog:review_delete", kwargs={"review_id": review.pk})
+        )
+        self.assertEqual(response.status_code, 405)
+        self.assertTrue(ProductReview.objects.filter(pk=review.pk).exists())
+
+    # --- CSRF -----------------------------------------------------------------
+
+    def test_post_without_csrf_is_rejected(self):
+        strict = Client(enforce_csrf_checks=True)
+        strict.force_login(self.author)
+        response = strict.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(ProductReview.objects.count(), 0)
+
+    # --- duplicate / validation -------------------------------------------------
+
+    def test_duplicate_create_is_handled_cleanly(self):
+        self._review_for(self.author)
+        self.client.force_login(self.author)
+        response = self.client.post(self.create_url, {"body": REVIEW_TEXT}, follow=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(ProductReview.objects.count(), 1)
+
+    def test_whitespace_only_post_is_rejected_with_a_persian_message(self):
+        self.client.force_login(self.author)
+        response = self.client.post(self.create_url, {"body": "   "}, follow=True)
+        self.assertEqual(ProductReview.objects.count(), 0)
+        messages = [str(m) for m in response.context["messages"]]
+        self.assertTrue(any("خالی" in m for m in messages), messages)
+
+    # --- verified purchase ----------------------------------------------------
+
+    def test_paid_purchase_is_verified(self):
+        make_order_with_product(self.author, self.product, "paid")
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertTrue(ProductReview.objects.first().is_verified_purchase)
+
+    def test_processing_purchase_is_verified(self):
+        make_order_with_product(self.author, self.product, "processing")
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertTrue(ProductReview.objects.first().is_verified_purchase)
+
+    def test_shipped_purchase_is_verified(self):
+        make_order_with_product(self.author, self.product, "shipped")
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertTrue(ProductReview.objects.first().is_verified_purchase)
+
+    def test_delivered_purchase_is_verified(self):
+        make_order_with_product(self.author, self.product, "delivered")
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertTrue(ProductReview.objects.first().is_verified_purchase)
+
+    def test_pending_payment_is_not_verified(self):
+        make_order_with_product(self.author, self.product, "pending_payment")
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertFalse(ProductReview.objects.first().is_verified_purchase)
+
+    def test_canceled_is_not_verified(self):
+        make_order_with_product(self.author, self.product, "canceled")
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertFalse(ProductReview.objects.first().is_verified_purchase)
+
+    def test_verified_check_runs_only_at_creation(self):
+        """The badge is frozen: a later order never flips an existing review."""
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        make_order_with_product(self.author, self.product, "paid")
+        self.assertFalse(ProductReview.objects.first().is_verified_purchase)
+
+    def test_no_purchase_gate(self):
+        """An authenticated user without any order may still review."""
+        self.client.force_login(self.author)
+        self.client.post(self.create_url, {"body": REVIEW_TEXT})
+        self.assertEqual(ProductReview.objects.count(), 1)
+        self.assertFalse(ProductReview.objects.first().is_verified_purchase)
+
+    # --- ownership / IDOR -------------------------------------------------------
+
+    def test_user_cannot_delete_another_user_s_review(self):
+        review = self._review_for(self.author)
+        self.client.force_login(self.stranger)
+        response = self.client.post(
+            reverse("catalog:review_delete", kwargs={"review_id": review.pk})
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(ProductReview.objects.filter(pk=review.pk).exists())
+
+    def test_unknown_review_id_deletes_yield_404(self):
+        self.client.force_login(self.author)
+        response = self.client.post(
+            reverse("catalog:review_delete", kwargs={"review_id": 99999})
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_owner_can_delete_their_own_review(self):
+        review = self._review_for(self.author)
+        self.client.force_login(self.author)
+        response = self.client.post(
+            reverse("catalog:review_delete", kwargs={"review_id": review.pk}),
+            follow=True,
+        )
+        self.assertEqual(ProductReview.objects.count(), 0)
+        messages = [str(m) for m in response.context["messages"]]
+        self.assertTrue(any("حذف" in m for m in messages))
+
+    # --- XSS ----------------------------------------------------------------
+
+    def test_script_payload_is_never_rendered_as_html(self):
+        self._review_for(self.author, body="<script>alert(1)</script>")
+        response = self.client.get(self.detail_url)
+        self.assertNotContains(response, "<script>alert(1)</script>")
+        self.assertContains(response, "&lt;script&gt;")
+
+    # --- product detail UI -------------------------------------------------------
+
+    def test_detail_shows_reviews_with_author_and_badge(self):
+        self._review_for(self.author, is_verified_purchase=True)
+        response = self.client.get(self.detail_url)
+        self.assertContains(response, "خریدار تأییدشده")
+        self.assertContains(response, "0912***789")
+        self.assertNotContains(response, "09123456789")
+
+    def test_detail_without_reviews_shows_the_empty_state(self):
+        response = self.client.get(self.detail_url)
+        self.assertContains(response, "هنوز نظری برای این محصول ثبت نشده است")
+
+    def test_detail_without_reviews_shows_anonymous_login_cta(self):
+        response = self.client.get(self.detail_url)
+        self.assertContains(response, "برای ثبت نظر وارد شوید")
+        self.assertNotContains(response, 'id="review-body"')
+
+    def test_detail_for_user_without_review_shows_the_form(self):
+        self.client.force_login(self.stranger)
+        response = self.client.get(self.detail_url)
+        self.assertContains(response, 'id="review-body"')
+
+    def test_detail_for_user_with_review_hides_form_and_shows_delete(self):
+        review = self._review_for(self.author)
+        self.client.force_login(self.author)
+        response = self.client.get(self.detail_url)
+        self.assertNotContains(response, 'name="body"')
+        self.assertContains(response, "حذف نظر")
+        self.assertContains(
+            response,
+            reverse("catalog:review_delete", kwargs={"review_id": review.pk}),
+        )
+
+    def test_stranger_s_delete_button_is_never_rendered(self):
+        self._review_for(self.author)
+        self.client.force_login(self.stranger)
+        response = self.client.get(self.detail_url)
+        self.assertContains(response, 'name="body"')
+        self.assertNotContains(response, "حذف نظر")
+
+    def test_only_the_ten_latest_reviews_are_rendered(self):
+        for index in range(13):
+            reviewer = User.objects.create_user(phone=f"093000000{index:02d}")
+            self._review_for(reviewer, body=f"{REVIEW_TEXT} {index}")
+        response = self.client.get(self.detail_url)
+        self.assertEqual(len(response.context["reviews"]), 10)
+
+    def test_review_listing_does_not_have_n_plus_one_queries(self):
+        for index in range(10):
+            reviewer = User.objects.create_user(phone=f"093100000{index:02d}")
+            self._review_for(reviewer, body=f"{REVIEW_TEXT} {index}")
+
+        with CaptureQueriesContext(connection) as ctx:
+            self.client.get(self.detail_url)
+        review_queries = [q for q in ctx.captured_queries if "productreview" in q["sql"]]
+        # One query for the list (authors joined) + at most one for the
+        # visitor's own review — never one per review row.
+        self.assertLessEqual(len(review_queries), 2, review_queries)
+
+
+class ProductReviewAdminTest(TestCase):
+    """The review is registered and manageable in Django Admin."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            phone="09120000009", password="x", is_staff=True, is_superuser=True
+        )
+        self.user = User.objects.create_user(phone="09123456789")
+        self.product = make_product(title="محصول ادمین")
+        self.review = ProductReview.objects.create(
+            user=self.user, product=self.product, body=REVIEW_TEXT
+        )
+
+    def test_changelist_is_reachable_and_lists_the_review(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("admin:catalog_productreview_changelist"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "محصول ادمین")
+
+    def test_admin_can_delete_a_review(self):
+        self.client.force_login(self.admin)
+        response = self.client.post(
+            reverse("admin:catalog_productreview_changelist"),
+            {
+                "action": "delete_selected",
+                "_selected_action": [self.review.pk],
+                "post": "yes",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(ProductReview.objects.count(), 0)

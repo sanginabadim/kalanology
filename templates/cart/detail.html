@@ -13,7 +13,7 @@
         <div class="row g-3 align-items-center">
             <div class="col-4 col-md-2">
                 {% if line.product.display_image %}
-                <img src="{{ line.product.display_image.url }}" alt="{{ line.product.title }}" class="img-fluid rounded border">
+                <img src="{{ line.product.display_image.url }}" alt="{{ line.product.title }}" class="img-fluid rounded border cart-item__image">
                 {% else %}
                 <div class="product-card__placeholder" aria-hidden="true"><i class="bi bi-image"></i></div>
                 {% endif %}
@@ -75,7 +75,7 @@
         {% endif %}
         <div class="d-flex justify-content-between align-items-center">
             <span class="fw-bold">مجموع ({{ summary.total_quantity|persian_digits }} کالا)</span>
-            <span class="price h5 mb-0">{{ summary.total_price|money }}</span>
+            <span class="price h5 mb-0 cart-summary-total">{{ summary.total_price|money }}</span>
         </div>
     </div>
 </div>

@@ -68,7 +68,7 @@
         <p class="mb-3">{{ product.short_description }}</p>
         {% endif %}
 
-        <div class="mb-2">
+        <div class="mb-3 product-detail__price-block">
             {% if line.is_available %}
             <span class="price h5">{{ line.unit_price|money }}</span>
             {% if product.has_discount and line.unit_price == product.final_price %}
@@ -136,6 +136,66 @@
     <div>{{ product.description|linebreaks }}</div>
 </section>
 {% endif %}
+
+<section class="mt-4" aria-labelledby="reviews-heading">
+    <h2 class="h6" id="reviews-heading">نظرات کاربران</h2>
+
+    {% if reviews %}
+    <ul class="list-unstyled mt-3 mb-0 review-list">
+        {% for review in reviews %}
+        <li class="review-item{% if review == user_review %} review-item--own{% endif %}">
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                <strong class="small">{{ review.author_display }}</strong>
+                {% if review.is_verified_purchase %}
+                <span class="badge bg-success-subtle review-badge">
+                    <i class="bi bi-patch-check-fill" aria-hidden="true"></i> خریدار تأییدشده
+                </span>
+                {% endif %}
+                <span class="text-muted small">{{ review.created_at }}</span>
+            </div>
+            <p class="review-body mb-0">{{ review.body|linebreaksbr }}</p>
+
+            {% if review == user_review %}
+            <form method="post" action="{% url 'catalog:review_delete' review.pk %}" class="mt-2">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-outline-danger btn-sm">
+                    <i class="bi bi-trash3" aria-hidden="true"></i> حذف نظر
+                </button>
+            </form>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p class="text-muted mt-3 mb-0">هنوز نظری برای این محصول ثبت نشده است. اولین نفر باشید.</p>
+    {% endif %}
+
+    <div class="mt-3">
+        {% if user_review %}
+        {# User already reviewed — the form is intentionally not shown again. #}
+        {% elif request.user.is_authenticated %}
+        <form method="post" action="{% url 'catalog:product_review_create' product.slug %}" class="review-form">
+            {% csrf_token %}
+            <label class="form-label small mb-1" for="review-body">نظر شما</label>
+            <textarea class="form-control {% if review_form.body.errors %}is-invalid{% endif %}"
+                      id="review-body" name="body" rows="4" required
+                      placeholder="تجربه خود از این محصول را بنویسید…"></textarea>
+            {% if review_form.body.errors %}
+            <div class="invalid-feedback d-block">
+                {{ review_form.body.errors.0 }}
+            </div>
+            {% endif %}
+            <button type="submit" class="btn btn-primary btn-sm mt-2">
+                <i class="bi bi-chat-square-text" aria-hidden="true"></i> ثبت نظر
+            </button>
+        </form>
+        {% else %}
+        <p class="small mb-0">
+            <a href="{% url 'accounts:login' %}">برای ثبت نظر وارد شوید</a>
+        </p>
+        {% endif %}
+    </div>
+</section>
 {% endblock %}
 
 {% block extra_js %}
