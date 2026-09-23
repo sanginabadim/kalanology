@@ -455,3 +455,72 @@ a:focus-visible,
 .review-form textarea {
     min-block-size: 6rem;
 }
+
+/* ==========================================================================
+   Phase 12A — homepage storefront polish. Colors come from the theme
+   variables above; logical properties keep RTL; no !important anywhere.
+   ========================================================================== */
+
+/* Hero logo: reuses the shared .brand-logo plate (the JPEG has no
+   transparency, so it keeps a fixed light plate in both themes) but is sized
+   by the viewport instead of the bar height. Width only, height left
+   automatic — the aspect ratio can therefore never be stretched. */
+.brand-logo--hero {
+    block-size: auto;
+    inline-size: min(100%, 32rem);
+    padding: 0.75rem 1rem;
+}
+
+@media (min-width: 768px) {
+    .brand-logo--hero {
+        inline-size: min(100%, 44rem);
+    }
+}
+
+/* Brand name under the logo. Sized up from body copy so it reads as the brand,
+   and colored from an existing theme variable (the same one the price and cart
+   totals already use) — so Light/Dark/System all follow automatically. */
+.home-hero__brand {
+    margin-block: 1rem 0;
+    font-size: clamp(1.5rem, 5vw, 2.5rem);
+    font-weight: 700;
+    color: var(--brand-primary-dark);
+}
+
+/* Trust card claim marks: a quiet ring on the page surface, so the three
+   approved claims read as one row on desktop and stack cleanly on mobile. */
+.trust-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 3rem;
+    block-size: 3rem;
+    margin-block-end: 0.5rem;
+    font-size: 1.375rem;
+    color: var(--brand-primary-dark);
+    background-color: var(--bg-body);
+    border: 1px solid var(--border-color);
+    border-radius: 50%;
+}
+
+/* Category cards share the product card's quiet lift, so the homepage reads as
+   one storefront. Border and shadow only — nothing here moves the layout. */
+.home-category {
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.home-category:hover,
+.home-category:focus-within {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0.25rem 0.75rem rgb(0 0 0 / 8%);
+}
+
+/* Child-category badges become light chips instead of solid blocks, so a card
+   can hold several without shouting. Scoped to the homepage category card, so
+   the catalog's own badges are untouched. */
+.home-category .badge {
+    --bs-badge-color: var(--text-secondary);
+    background-color: var(--bg-body);
+    border: 1px solid var(--border-color);
+    font-weight: 500;
+}

@@ -1,23 +1,127 @@
 {% extends "base.html" %}
+{% load static %}
 
 {% block title %}خانه{% endblock %}
 
 {% block content %}
-<div class="row justify-content-center">
-    <div class="col-12 col-md-8 text-center">
-        <h1 class="display-5 mb-3">فروشگاه آنلاین چند تأمین‌کننده</h1>
-        <p class="lead text-muted">
-            یک بستر عمومی و قابل توسعه برای فروشگاه‌های آنلاین با چند تأمین‌کننده.
-            این صفحه فقط برای تست پایه‌های پروژه ساخته شده است.
-        </p>
-        <p class="text-muted small">
-            تم فعلی خود را تغییر دهم و صفحه را refresh کن — انتخاب تو در مرورگر ذخیره می‌شود.
-        </p>
-
-        <p class="mt-4 d-flex flex-wrap justify-content-center gap-2">
-            <a class="btn btn-primary" href="{% url 'catalog:product_list' %}">مشاهده محصولات</a>
-            <a class="btn btn-outline-secondary" href="{% url 'catalog:category_list' %}">دسته‌بندی‌ها</a>
-        </p>
+{# ------------------------------------------------------------------ Hero #}
+{# The brand logo *is* the hero: one static image on a soft card. No carousel, #}
+{# no rotating banners, no statistics and no supplier messaging. The heading   #}
+{# stays in the DOM for screen readers and SEO but is never drawn.             #}
+<section class="mb-4 mb-md-5" aria-labelledby="home-hero-title">
+    <div class="card">
+        <div class="card-body text-center py-3 px-2">
+            <h1 id="home-hero-title" class="visually-hidden">کالانولوژی</h1>
+            <img src="{% static 'img/logo.jpg' %}" alt="لوگوی Kalanology" class="brand-logo brand-logo--hero mx-auto">
+            {# Brand name under the logo. aria-hidden, because the hidden h1 above   #}
+            {# already names the brand — screen readers must not hear it twice.      #}
+            <p class="home-hero__brand" aria-hidden="true">کالانولوژی | فروشگاه گجت و لوازم الکتریکی </p>
+            <p class="d-flex flex-wrap justify-content-center gap-2 mt-4 mb-0">
+                <a class="btn btn-primary px-4" href="{% url 'catalog:product_list' %}">مشاهده محصولات</a>
+                <a class="btn btn-outline-secondary px-4" href="{% url 'catalog:category_list' %}">دسته‌بندی‌ها</a>
+            </p>
+        </div>
     </div>
-</div>
+</section>
+
+{# -------------------------------------------------- Featured products #}
+{% if featured_cards %}
+<section class="mb-4 mb-md-5" aria-labelledby="home-featured-title">
+    <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 border-bottom pb-2 mb-3">
+        <h2 id="home-featured-title" class="h4 mb-0">محصولات ویژه</h2>
+        {# See-all is mobile-only: on desktop the expanded navbar already links محصولات. #}
+        <a class="small text-decoration-none d-lg-none" href="{% url 'catalog:product_list' %}">مشاهده همه محصولات</a>
+    </div>
+    <div class="row g-3">
+        {% for card in featured_cards %}
+        <div class="col-6 col-md-4 col-lg-3">
+            {% include "catalog/partials/product_card.html" with product=card.product line=card.line %}
+        </div>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}
+
+{# -------------------------------------------------- Branding / trust card #}
+{# Sits between «محصولات ویژه» and «جدیدترین محصولات» (Phase 12A). The content #}
+{# is unchanged: the slogan plus the same three approved safe claims. Claim    #}
+{# marks are rings drawn from the theme variables — no custom colors, no JS.   #}
+<section class="mb-4 mb-md-5" aria-label="کالانولوژی">
+    <div class="card">
+        <div class="card-body text-center py-4 py-md-5 px-3">
+            <p class="h4 mb-4">کالانولوژی؛ علمِ یک انتخاب خوب</p>
+            <ul class="list-unstyled row row-cols-1 row-cols-sm-3 g-4 justify-content-center mb-0">
+                <li class="col">
+                    <span class="trust-mark"><i class="bi bi-truck" aria-hidden="true"></i></span>
+                    <span class="d-block">ارسال به سراسر کشور</span>
+                </li>
+                <li class="col">
+                    <span class="trust-mark"><i class="bi bi-headset" aria-hidden="true"></i></span>
+                    <span class="d-block">پشتیبانی پاسخ‌گو</span>
+                </li>
+                <li class="col">
+                    <span class="trust-mark"><i class="bi bi-shield-check" aria-hidden="true"></i></span>
+                    <span class="d-block">خرید مطمئن</span>
+                </li>
+            </ul>
+        </div>
+    </div>
+</section>
+
+{# ---------------------------------------------------- Newest products #}
+{# Newest excludes featured rows — the two sections never overlap.      #}
+{% if newest_cards %}
+<section class="mb-4 mb-md-5" aria-labelledby="home-newest-title">
+    <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 border-bottom pb-2 mb-3">
+        <h2 id="home-newest-title" class="h4 mb-0">جدیدترین محصولات</h2>
+        {# See-all is mobile-only: on desktop the expanded navbar already links محصولات. #}
+        <a class="small text-decoration-none d-lg-none" href="{% url 'catalog:product_list' %}">مشاهده همه محصولات</a>
+    </div>
+    <div class="row g-3">
+        {% for card in newest_cards %}
+        <div class="col-6 col-md-4 col-lg-3">
+            {% include "catalog/partials/product_card.html" with product=card.product line=card.line %}
+        </div>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}
+
+{# ------------------------------------------------------------ Categories #}
+{% if categories %}
+<section class="mb-4 mb-md-5" aria-labelledby="home-categories-title">
+    <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 border-bottom pb-2 mb-3">
+        <h2 id="home-categories-title" class="h4 mb-0">دسته‌بندی‌ها</h2>
+        {# See-all is mobile-only: on desktop the expanded navbar already links دسته‌بندی‌ها. #}
+        <a class="small text-decoration-none d-lg-none" href="{% url 'catalog:category_list' %}">مشاهده همه دسته‌بندی‌ها</a>
+    </div>
+    <div class="row g-3">
+        {% for category in categories %}
+        <div class="col-12 col-md-6 col-lg-4">
+            <div class="card h-100 home-category">
+                <div class="card-body">
+                    <h3 class="h6 mb-2">
+                        <a class="text-decoration-none" href="{% url 'catalog:category_detail' category.slug %}">{{ category.name }}</a>
+                    </h3>
+
+                    {% if category.description %}
+                    <p class="text-muted small mb-2">{{ category.description|truncatechars:120 }}</p>
+                    {% endif %}
+
+                    {% if category.children.all %}
+                    <ul class="list-unstyled d-flex flex-wrap gap-2 mb-0">
+                        {% for child in category.children.all %}
+                        <li>
+                            <a class="badge text-bg-secondary text-decoration-none" href="{% url 'catalog:category_detail' child.slug %}">{{ child.name }}</a>
+                        </li>
+                        {% endfor %}
+                    </ul>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}
 {% endblock %}
