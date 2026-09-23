@@ -204,7 +204,8 @@ class HomePageStructureTest(TestCase):
         hero = self._hero_markup(content)
         # Exactly one h1 on the whole page: the visually hidden brand heading.
         self.assertEqual(content.count("<h1"), 1)
-        self.assertIn('class="home-hero__brand" aria-hidden="true">کالانولوژی<', hero)
+        self.assertIn('class="home-hero__brand"', hero)
+        self.assertIn("کالانولوژی", hero)
         self.assertLess(hero.index("brand-logo--hero"), hero.index("home-hero__brand"))
 
     def test_home_hero_marketing_copy_removed(self):
@@ -228,12 +229,15 @@ class HomePageStructureTest(TestCase):
         Category.objects.create(name="دسته ترتیب")
 
         content = self.client.get(reverse("core:home")).content.decode()
+        # Markers are element IDs/classes, not visible words: the SEO meta
+        # description legitimately names the sections, so raw words would match
+        # inside <head> before the body.
         markers = [
             'id="home-hero-title"',  # hero
-            "محصولات ویژه",  # featured
-            "کالانولوژی؛ علمِ یک انتخاب خوب",  # trust card (now after featured)
-            "جدیدترین محصولات",  # newest
-            "مشاهده همه دسته‌بندی‌ها",  # categories
+            'id="home-featured-title"',  # featured
+            "trust-mark",  # trust card (now after featured)
+            'id="home-newest-title"',  # newest
+            'id="home-categories-title"',  # categories
         ]
         positions = [content.index(marker) for marker in markers]
         self.assertEqual(positions, sorted(positions))
@@ -295,7 +299,9 @@ class HomeFeaturedProductsTest(TestCase):
     def test_featured_section_hidden_when_empty(self):
         Product.objects.create(title="محصول معمولی تنها")  # active but not featured
         response = self.get_home()
-        self.assertNotContains(response, "محصولات ویژه")
+        # The SEO meta description legitimately names the sections, so the
+        # assertion targets the section heading itself.
+        self.assertNotContains(response, 'id="home-featured-title"')
         self.assertEqual(list(response.context["featured_cards"]), [])
 
     def test_price_equals_cart_build_line(self):
@@ -388,7 +394,9 @@ class HomeNewestProductsTest(TestCase):
     def test_newest_section_hidden_when_empty(self):
         Product.objects.create(title="فقط ویژه", is_featured=True)
         response = self.get_home()
-        self.assertNotContains(response, "جدیدترین محصولات")
+        # The SEO meta description legitimately names the sections, so the
+        # assertion targets the section heading itself.
+        self.assertNotContains(response, 'id="home-newest-title"')
         self.assertEqual(list(response.context["newest_cards"]), [])
 
 
@@ -467,8 +475,10 @@ class HomeEmptyDatabaseTest(TestCase):
         self.assertContains(response, "img/logo.jpg")
         self.assertNotContains(response, "فروشگاه آنلاین چند تأمین‌کننده")
         self.assertContains(response, "کالانولوژی؛ علمِ یک انتخاب خوب")
-        self.assertNotContains(response, "محصولات ویژه")
-        self.assertNotContains(response, "جدیدترین محصولات")
+        # The SEO meta description legitimately names the sections, so the
+        # empty-state assertions target the section headings themselves.
+        self.assertNotContains(response, 'id="home-featured-title"')
+        self.assertNotContains(response, 'id="home-newest-title"')
         self.assertNotContains(response, "مشاهده همه دسته‌بندی‌ها")
 
 

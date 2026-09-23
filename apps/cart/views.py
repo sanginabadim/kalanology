@@ -10,6 +10,7 @@ from django.shortcuts import redirect, render
 from django.views.decorators.http import require_POST
 
 from apps.catalog.models import Product
+from apps.core.seo import NOINDEX_ROBOTS
 
 from .forms import AddToCartForm, UpdateQuantityForm
 from .services.cart import (
@@ -55,7 +56,14 @@ def cart_detail(request):
     """Show the cart (read-only)."""
     lines = get_cart_lines(request)
     return render(
-        request, "cart/detail.html", {"lines": lines, "summary": cart_summary(lines)}
+        request,
+        "cart/detail.html",
+        {
+            "lines": lines,
+            "summary": cart_summary(lines),
+            # A cart is per-visitor and thin — keep it out of the index.
+            "seo_robots": NOINDEX_ROBOTS,
+        },
     )
 
 

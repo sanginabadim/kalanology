@@ -15,6 +15,7 @@ from django.views.decorators.http import require_POST
 
 from apps.cart.services.merge import merge_session_cart_into_user
 from apps.cart.services.session_cart import get_session_cart
+from apps.core.seo import NOINDEX_ROBOTS
 
 from .forms import OTPVerificationForm, PhoneRequestOTPForm
 from .services import otp as otp_service
@@ -76,7 +77,14 @@ def login_view(request):
             return redirect(verify_url)
 
     return render(
-        request, "accounts/login.html", {"form": form, "next": _safe_next(request, "")}
+        request,
+        "accounts/login.html",
+        {
+            "form": form,
+            "next": _safe_next(request, ""),
+            # Authentication screens are private and thin — never indexed.
+            "seo_robots": NOINDEX_ROBOTS,
+        },
     )
 
 
@@ -126,6 +134,7 @@ def verify_view(request):
             "phone": phone,
             "otp_expires_at": otp.expires_at if otp else None,
             "next": _safe_next(request, ""),
+            "seo_robots": NOINDEX_ROBOTS,
         },
     )
 

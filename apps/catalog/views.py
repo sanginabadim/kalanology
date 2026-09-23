@@ -11,6 +11,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
 from apps.cart.services.cart import CartLine, build_line
+from apps.core import seo
 from apps.orders.models import OrderItem
 from apps.suppliers.services.selection import selectable_supplier_products_queryset
 
@@ -89,6 +90,52 @@ def _cards(products):
     return cards
 
 
+def _product_og_image(request, product):
+    """Absolute product image for Open Graph, or the brand logo when there is none."""
+    image = product.display_image
+    if image:
+        return request.build_absolute_uri(image.url)
+    return seo.absolute_static_url(request, seo.DEFAULT_OG_IMAGE_PATH)
+
+
+def _product_breadcrumb(request, product):
+    """The trail the template renders: home → products → (category) → product."""
+    items = [
+        ("خانه", seo.absolute_url(request, "core:home")),
+        ("محصولات", seo.absolute_url(request, "catalog:product_list")),
+    ]
+    if product.category:
+        items.append(
+            (
+                product.category.name,
+                seo.absolute_url(
+                    request, "catalog:category_detail", slug=product.category.slug
+                ),
+            )
+        )
+    items.append((product.title, None))
+    return items
+
+
+def _category_breadcrumb(request, category):
+    """The trail the template renders: home → categories → (parent) → category."""
+    items = [
+        ("خانه", seo.absolute_url(request, "core:home")),
+        ("دسته‌بندی‌ها", seo.absolute_url(request, "catalog:category_list")),
+    ]
+    if category.parent:
+        items.append(
+            (
+                category.parent.name,
+                seo.absolute_url(
+                    request, "catalog:category_detail", slug=category.parent.slug
+                ),
+            )
+        )
+    items.append((category.name, None))
+    return items
+
+
 def product_list(request):
     """List all active products."""
     products = (
@@ -101,7 +148,20 @@ def product_list(request):
     return render(
         request,
         "catalog/product_list.html",
-        {"page_obj": page_obj, "cards": _cards(page_obj.object_list)},
+        {
+            "page_obj": page_obj,
+            "cards": _cards(page_obj.object_list),
+            "seo_title": seo.page_title("محصولات"),
+            "seo_description": seo.PRODUCT_LIST_DESCRIPTION,
+            # Page 2 canonicalises to page 2; everything else canonicalises to
+            # the bare path — query strings never reach the canonical.
+            "seo_canonical": seo.canonical_for(request, page_obj),
+            "seo_json_ld": [
+                seo.breadcrumb_json_ld(
+                    [("خانه", seo.absolute_url(request, "core:home")), ("محصولات", None)]
+                )
+            ],
+        },
     )
 
 
@@ -153,6 +213,16 @@ def product_detail(request, slug):
             "reviews": reviews,
             "user_review": user_review,
             "review_form": ReviewForm(),
+            "seo_title": seo.page_title(product.title),
+            "seo_description": seo.product_description(product),
+            "seo_og_type": "product",
+            "seo_og_image": _product_og_image(request, product),
+            # The structured data reuses the very same ``line`` the page renders,
+            # so price and availability can never disagree with the cart.
+            "seo_json_ld": [
+                seo.product_json_ld(request, product, line),
+                seo.breadcrumb_json_ld(_product_breadcrumb(request, product)),
+            ],
         },
     )
 
@@ -233,7 +303,23 @@ def category_list(request):
         )
         .order_by("sort_order", "name", "pk")
     )
-    return render(request, "catalog/category_list.html", {"categories": categories})
+    return render(
+        request,
+        "catalog/category_list.html",
+        {
+            "categories": categories,
+            "seo_title": seo.page_title("دسته‌بندی‌ها"),
+            "seo_description": seo.CATEGORY_LIST_DESCRIPTION,
+            "seo_json_ld": [
+                seo.breadcrumb_json_ld(
+                    [
+                        ("خانه", seo.absolute_url(request, "core:home")),
+                        ("دسته‌بندی‌ها", None),
+                    ]
+                )
+            ],
+        },
+    )
 
 
 def category_detail(request, slug):
@@ -259,5 +345,11 @@ def category_detail(request, slug):
             "children": children,
             "page_obj": page_obj,
             "cards": _cards(page_obj.object_list),
+            "seo_title": seo.page_title(category.name),
+            "seo_description": seo.category_description(category),
+            "seo_canonical": seo.canonical_for(request, page_obj),
+            "seo_json_ld": [
+                seo.breadcrumb_json_ld(_category_breadcrumb(request, category))
+            ],
         },
     )

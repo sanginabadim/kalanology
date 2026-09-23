@@ -43,6 +43,8 @@ DJANGO_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    # Phase 13B — bundled sitemap framework (no third-party dependency).
+    "django.contrib.sitemaps",
 ]
 
 PROJECT_APPS = [
@@ -85,6 +87,8 @@ TEMPLATES = [
                 "django.template.context_processors.request",
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
+                # Phase 13B — SEO defaults (canonical, robots, site name, og image).
+                "apps.core.context_processors.seo_defaults",
             ],
         },
     },

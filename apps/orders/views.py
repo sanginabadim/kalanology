@@ -12,6 +12,7 @@ from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404, redirect, render
 
 from apps.cart.services.cart import cart_summary, get_cart_lines
+from apps.core.seo import NOINDEX_ROBOTS
 
 from .forms import CheckoutForm
 from .models import Order, OrderItem
@@ -80,7 +81,15 @@ def checkout(request):
         return redirect("cart:detail")
 
     return render(
-        request, "orders/checkout.html", {"form": form, "lines": lines, "summary": summary}
+        request,
+        "orders/checkout.html",
+        {
+            "form": form,
+            "lines": lines,
+            "summary": summary,
+            # Private, per-user and thin — never indexed.
+            "seo_robots": NOINDEX_ROBOTS,
+        },
     )
 
 
@@ -89,7 +98,11 @@ def order_list(request):
     """List the requesting user's own orders, newest first."""
     orders = Order.objects.filter(user=request.user)
     page_obj = Paginator(orders, ORDERS_PAGE_SIZE).get_page(request.GET.get("page"))
-    return render(request, "orders/order_list.html", {"page_obj": page_obj})
+    return render(
+        request,
+        "orders/order_list.html",
+        {"page_obj": page_obj, "seo_robots": NOINDEX_ROBOTS},
+    )
 
 
 @login_required
@@ -104,4 +117,8 @@ def order_detail(request, number):
         number=number,
         user=request.user,
     )
-    return render(request, "orders/order_detail.html", {"order": order})
+    return render(
+        request,
+        "orders/order_detail.html",
+        {"order": order, "seo_robots": NOINDEX_ROBOTS},
+    )
