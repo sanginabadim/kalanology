@@ -62,6 +62,25 @@
                     <span class="d-block">خرید مطمئن</span>
                 </li>
             </ul>
+
+            {# Enamad trust seal — single clickable seal (no second CTA). URL and    #}
+            {# Code are copied verbatim from templates/base.html; no rel per the      #}
+            {# official Enamad notice. width/height intentionally omitted: the true   #}
+            {# artwork size is unverified, so .footer-trust__seal's existing CSS      #}
+            {# (inline-size: auto + object-fit: contain) governs the ratio.           #}
+            <hr class="footer-divider my-4">
+            <div class="footer-trust text-center">
+                <p class="h5 fw-bold mb-1">با اطمینان بیشتری خرید کنید</p>
+                <p class="text-muted small mb-3">هویت و اطلاعات فروشگاه کالانولوژی را می‌توانید از طریق نماد اعتماد الکترونیکی در سایت اینماد بررسی کنید.</p>
+                <a href="https://trustseal.enamad.ir/?id=8024032&amp;Code=8lQuDyBTd39PUK6vKLhA3RjkliH2aPJc"
+                   target="_blank" referrerpolicy="origin"
+                   aria-label="مشاهده نماد اعتماد الکترونیکی کالانولوژی در سایت اینماد">
+                    <img src="https://trustseal.enamad.ir/logo.aspx?id=8024032&amp;Code=8lQuDyBTd39PUK6vKLhA3RjkliH2aPJc"
+                         alt="نماد اعتماد الکترونیکی کالانولوژی"
+                         class="footer-trust__seal mx-auto" loading="lazy"
+                         referrerpolicy="origin" code="8lQuDyBTd39PUK6vKLhA3RjkliH2aPJc">
+                </a>
+            </div>
         </div>
     </div>
 </section>

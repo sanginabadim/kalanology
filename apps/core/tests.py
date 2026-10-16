@@ -608,9 +608,15 @@ class FooterEnamadTest(TestCase):
 
     @staticmethod
     def _enamad_anchor(content):
-        """The single <a> opening tag that points at the Enamad domain."""
-        start = content.index("trustseal.enamad.ir")
-        tag_start = content.rindex("<a ", 0, start)
+        """The <a> opening tag of the Enamad seal **inside <footer>** only.
+
+        The seal now also renders on the homepage (inside <main>), which
+        precedes <footer> in the DOM — so the search must be scoped to the
+        footer, otherwise the homepage anchor would be the one checked.
+        """
+        start = content.index("<footer")
+        seal = content.index("trustseal.enamad.ir", start)
+        tag_start = content.rindex("<a ", start, seal)
         return content[tag_start : content.index(">", tag_start)]
 
     def setUp(self):
@@ -634,3 +640,76 @@ class FooterEnamadTest(TestCase):
     def test_enamad_link_preserves_referrer_policy(self):
         tag = self._enamad_anchor(self.content)
         self.assertIn('referrerpolicy="origin"', tag)
+
+
+class HomeEnamadSealTest(TestCase):
+    """The homepage Enamad seal inside the existing trust card (home.html).
+
+    One clickable seal only (no second CTA), URLs/Code copied verbatim from
+    base.html, and the artwork ratio left to the existing
+    ``.footer-trust__seal`` CSS (no width/height asserted: the true artwork
+    size is unverified).
+    """
+
+    VERIFY_PATH = "trustseal.enamad.ir/?id=8024032"
+    SEAL_PATH = "trustseal.enamad.ir/logo.aspx?id=8024032"
+    TITLE = "با اطمینان بیشتری خرید کنید"
+    DESCRIPTION = (
+        "هویت و اطلاعات فروشگاه کالانولوژی را می‌توانید از طریق نماد اعتماد "
+        "الکترونیکی در سایت اینماد بررسی کنید."
+    )
+    ARIA_LABEL = "مشاهده نماد اعتماد الکترونیکی کالانولوژی در سایت اینماد"
+    ALT = "نماد اعتماد الکترونیکی کالانولوژی"
+
+    @staticmethod
+    def _home_seal_anchor(content):
+        """The Enamad <a> opening tag in <main> (before the <footer> copy)."""
+        seal = content.index("trustseal.enamad.ir")
+        tag_start = content.rindex("<a ", 0, seal)
+        return content[tag_start : content.index(">", tag_start)]
+
+    def setUp(self):
+        self.content = self.client.get(reverse("core:home")).content.decode()
+
+    def test_home_contains_official_enamad_urls(self):
+        self.assertIn(self.VERIFY_PATH, self.content)
+        self.assertIn(self.SEAL_PATH, self.content)
+
+    def test_home_seal_link_is_safe_and_policy_carrying(self):
+        tag = self._home_seal_anchor(self.content)
+        self.assertIn('target="_blank"', tag)
+        self.assertIn('referrerpolicy="origin"', tag)
+        # Official Enamad notice: rel must be absent — but only checked on
+        # this seal link; other links on the page are out of scope here.
+        self.assertNotIn("noopener", tag)
+
+    def test_home_seal_copy_is_the_approved_persian(self):
+        self.assertIn(self.TITLE, self.content)
+        self.assertIn(self.DESCRIPTION, self.content)
+        self.assertIn(f'aria-label="{self.ARIA_LABEL}"', self.content)
+        self.assertIn(f'alt="{self.ALT}"', self.content)
+
+    def test_home_seal_lives_inside_the_trust_card(self):
+        claims = self.content.index("trust-mark")
+        seal = self.content.index("footer-trust")
+        self.assertLess(claims, seal)
+        # Still the same section: the three claims' <ul> closes before it.
+        self.assertLess(self.content.index("</ul>", claims), seal)
+        # No <section> may start between the claims and the seal (the seal must
+        # not have spawned its own section).
+        self.assertNotIn("<section", self.content[claims:seal])
+        # The next approved section marker comes after the seal when present —
+        # it is conditional (hidden on an empty database), so only assert it
+        # when it rendered.
+        newest = self.content.find('id="home-newest-title"')
+        if newest != -1:
+            self.assertLess(seal, newest)
+        self.assertIn('id="home-hero-title"', self.content)
+
+    def test_home_deferred_claims_still_absent(self):
+        for claim in ("۲۴ ساعته", "ضمانت اصالت کالا", "ارسال سریع", "تحویل سریع"):
+            with self.subTest(claim=claim):
+                self.assertNotIn(claim, self.content)
+
+    def test_home_single_h1_untouched_by_seal(self):
+        self.assertEqual(self.content.count("<h1"), 1)
