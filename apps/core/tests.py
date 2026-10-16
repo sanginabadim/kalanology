@@ -593,3 +593,44 @@ class HomeQueryBudgetTest(TestCase):
         # Deliberately generous upper bound — the goal is "no N+1", not an
         # exact count that breaks on innocent template tweaks.
         self.assertLessEqual(len(ctx.captured_queries), 20)
+
+
+class FooterEnamadTest(TestCase):
+    """The official Enamad trust seal in the shared footer (base.html).
+
+    The seal lives in the brand column so the 3-column footer grid stays
+    untouched. Dimensions (125x136) are provisional until the official
+    artwork is inspected in a browser.
+    """
+
+    VERIFY_PATH = "trustseal.enamad.ir/?id=8024032"
+    SEAL_PATH = "trustseal.enamad.ir/logo.aspx?id=8024032"
+
+    @staticmethod
+    def _enamad_anchor(content):
+        """The single <a> opening tag that points at the Enamad domain."""
+        start = content.index("trustseal.enamad.ir")
+        tag_start = content.rindex("<a ", 0, start)
+        return content[tag_start : content.index(">", tag_start)]
+
+    def setUp(self):
+        self.content = self.client.get(reverse("core:home")).content.decode()
+
+    def test_footer_contains_enamad_verification_link(self):
+        self.assertIn(self.VERIFY_PATH, self.content)
+
+    def test_footer_contains_enamad_seal_image(self):
+        self.assertIn(self.SEAL_PATH, self.content)
+        self.assertIn('alt="نماد اعتماد الکترونیکی کالانولوژی"', self.content)
+
+    def test_enamad_link_opens_in_new_tab_with_referrer_policy(self):
+        tag = self._enamad_anchor(self.content)
+        self.assertIn('target="_blank"', tag)
+        self.assertIn('referrerpolicy="origin"', tag)
+        # Per the official Enamad notice, rel="noopener noreferrer" must NOT
+        # be present on the seal link — it may prevent the seal from showing.
+        self.assertNotIn("noopener", tag)
+
+    def test_enamad_link_preserves_referrer_policy(self):
+        tag = self._enamad_anchor(self.content)
+        self.assertIn('referrerpolicy="origin"', tag)
