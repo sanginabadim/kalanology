@@ -8,6 +8,7 @@ Exit codes: 0 = SUCCESS (every record valid), 1 = PARTIAL/FAILED or bad input.
 Counters are the *only* output; prices, names and raw texts are never printed.
 """
 
+import json
 import logging
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from apps.integrations.shopisho.parser import (
     MdProductDataInvalid,
     MdProductDataNotFound,
     parse_shopisho_html,
+    validate_product_records,
 )
 
 logger = logging.getLogger("integrations.shopisho.sync")
@@ -39,7 +41,7 @@ def default_fixture_path():
 
 class Command(BaseCommand):
     help = (
-        "Parse saved Shopisho partner-list HTML and print validity counters. "
+        "Parse saved Shopisho HTML or JSON and print validity counters. "
         "Read-only: no database writes, no network, no credentials."
     )
 
@@ -47,37 +49,92 @@ class Command(BaseCommand):
         parser.add_argument(
             "--source",
             default=None,
-            help="Path to a saved HTML file. Defaults to the bundled fixture.",
+            help=(
+                "Path to a saved HTML or JSON file. Defaults to the bundled "
+                "fixture for HTML; for JSON, supply the path to the file."
+            ),
         )
         parser.add_argument(
             "--dry-run",
             action="store_true",
             default=True,
-            help="Read-only mode (default; the only mode in Phase 1).",
+            help="Read-only mode (default; the only mode in Phase 2).",
         )
         parser.add_argument(
             "--no-dry-run",
             action="store_false",
             dest="dry_run",
-            help="Refused in Phase 1: live writes are not implemented.",
+            help="Refused in Phase 2: live writes are not implemented.",
         )
 
     def handle(self, *args, **options):
         if not options["dry_run"]:
-            raise CommandError("Live mode is not implemented in Phase 1.")
+            raise CommandError("Live mode is not implemented in Phase 2.")
         started = time.monotonic()
         source = options["source"] or str(default_fixture_path())
         path = Path(source)
         if not path.is_file():
             raise CommandError(f"Source file not found: {path}")
         try:
-            html = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
         except OSError as exc:
             raise CommandError(f"Cannot read source file: {path}") from exc
 
+        # --- format detection: try JSON first, fall back to HTML --------------
+        _NOT_JSON = object()
+        document = _NOT_JSON
         try:
-            _records, report = parse_shopisho_html(html)
-        except (MdProductDataNotFound, MdProductDataInvalid) as exc:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            document = _NOT_JSON
+
+        if document is _NOT_JSON:
+            # HTML path ---------------------------------------------------------
+            try:
+                html = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                html = raw.decode("utf-8", errors="replace")
+
+            try:
+                _records, report = parse_shopisho_html(html)
+            except (MdProductDataNotFound, MdProductDataInvalid) as exc:
+                report = {
+                    "total_records": 0,
+                    "valid_records": 0,
+                    "invalid_records": 0,
+                    "duplicate_ids": 0,
+                    "unknown_stock_status": 0,
+                    "parse_errors": 1,
+                    "status": "FAILED",
+                }
+                self._emit(report, started)
+                raise CommandError(str(exc)) from exc
+            self._emit(report, started)
+            if report["status"] != "SUCCESS":
+                raise CommandError(
+                    f"Sync dry-run {report['status']}: see counters."
+                )
+            return report["status"]
+
+        # --- JSON path: same validator/counters as the HTML path -------------
+        if not isinstance(document, list):
+            report = {
+                "total_records": 0,
+                "valid_records": 0,
+                "invalid_records": 0,
+                "duplicate_ids": 0,
+                "unknown_stock_status": 0,
+                "parse_errors": 1,
+                "status": "FAILED",
+            }
+            self._emit(report, started)
+            raise CommandError(
+                "JSON root must be an array of records (details hidden)."
+            )
+
+        try:
+            _records, report = validate_product_records(document)
+        except MdProductDataInvalid as exc:
             report = {
                 "total_records": 0,
                 "valid_records": 0,
@@ -89,10 +146,11 @@ class Command(BaseCommand):
             }
             self._emit(report, started)
             raise CommandError(str(exc)) from exc
-
         self._emit(report, started)
         if report["status"] != "SUCCESS":
-            raise CommandError(f"Sync dry-run {report['status']}: see counters.")
+            raise CommandError(
+                f"Sync dry-run {report['status']}: see counters."
+            )
         return report["status"]
 
     def _emit(self, report, started):
