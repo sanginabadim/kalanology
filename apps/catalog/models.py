@@ -20,6 +20,7 @@ from .utils import (
     product_main_image_upload_to,
     validate_image_size,
 )
+from .watermark import discard_output, prepare_image_for_save
 
 # Shared by both image fields: extension whitelist + size limit.
 # These are *field* validators, so they run wherever Django validates fields.
@@ -225,9 +226,21 @@ class Product(models.Model):
             raise ValidationError(errors)
 
     def save(self, *args, **kwargs):
+        """Build the slug on first save, then watermark a new main image.
+
+        Phase 15-A: ``prepare_image_for_save`` runs before the row is
+        written so an unwatermarked image can never be published; if the
+        underlying ``save()`` then fails, the freshly created watermark
+        output is removed again (no orphan file).
+        """
         if not self.slug:
             self.slug = build_unique_slug(self, self.title, max_length=220)
-        super().save(*args, **kwargs)
+        watermark_output = prepare_image_for_save(self, "main_image")
+        try:
+            super().save(*args, **kwargs)
+        except Exception:
+            discard_output(self.main_image.storage, watermark_output)
+            raise
 
     @property
     def has_discount(self):
@@ -279,6 +292,19 @@ class ProductImage(models.Model):
         ordering = ["sort_order", "id"]
         verbose_name = "تصویر محصول"
         verbose_name_plural = "تصاویر محصول"
+
+    def save(self, *args, **kwargs):
+        """Watermark a newly attached gallery image (same choke point as
+        ``Product.main_image`` — Phase 15-A). A processing failure stops
+        the row from being written; a failed row write removes the fresh
+        watermark output file again.
+        """
+        watermark_output = prepare_image_for_save(self, "image")
+        try:
+            super().save(*args, **kwargs)
+        except Exception:
+            discard_output(self.image.storage, watermark_output)
+            raise
 
     def __str__(self):
         return f"{self.product.title} — {self.pk}"

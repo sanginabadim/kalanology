@@ -5,9 +5,12 @@ import shutil
 import tempfile
 from decimal import Decimal
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection, transaction
 from django.db.models.deletion import ProtectedError
@@ -25,6 +28,12 @@ from apps.suppliers.tests import make_product, make_supply, make_supplier
 
 from .models import Category, Product, ProductImage, ProductReview
 from .utils import MAX_IMAGE_SIZE_BYTES, validate_image_size
+from .watermark import (
+    WATERMARK_MARGIN_RATIO,
+    WATERMARK_MARKER,
+    WATERMARK_WIDTH_RATIO,
+    logo_path,
+)
 
 
 def build_image_file(name="test.jpg"):
@@ -335,7 +344,9 @@ class ProductImageModelTest(TempMediaMixin, TestCase):
         image = ProductImage.objects.create(
             product=self.product, image=build_image_file("عکس-اصلی.jpg")
         )
-        self.assertTrue(image.image.name.startswith("products/gallery/"))
+        self.assertTrue(
+            image.image.name.startswith("products/gallery/"), image.image.name
+        )
         self.assertNotIn("عکس", image.image.name)
 
     def test_images_are_ordered_by_sort_order(self):
@@ -367,6 +378,316 @@ class ProductImageModelTest(TempMediaMixin, TestCase):
 
     def test_display_image_is_none_without_any_image(self):
         self.assertIsNone(self.product.display_image)
+
+
+class ProductImageWatermarkTest(TempMediaMixin, TestCase):
+    """Phase 15-A — unified watermarking of main and gallery images.
+
+    Every test uses synthetic in-memory images and a temporary MEDIA_ROOT;
+    no real product file, network service or production database is touched.
+    """
+
+    HOST_COLOR = (10, 20, 30)
+
+    def setUp(self):
+        # TempMediaMixin shares one folder per class; start every test clean
+        # so file-count assertions stay meaningful.
+        shutil.rmtree(self._temp_media, ignore_errors=True)
+        Path(self._temp_media).mkdir(parents=True, exist_ok=True)
+        self.product = Product.objects.create(title="گوشی")
+
+    # -- helpers ----------------------------------------------------------
+    def build_image(
+        self,
+        name="photo.jpg",
+        size=(200, 150),
+        image_format="JPEG",
+        mode="RGB",
+        color=HOST_COLOR,
+    ):
+        buffer = BytesIO()
+        Image.new(mode, size, color).save(buffer, format=image_format)
+        content_types = {
+            "JPEG": "image/jpeg",
+            "PNG": "image/png",
+            "WEBP": "image/webp",
+        }
+        return SimpleUploadedFile(
+            name, buffer.getvalue(), content_type=content_types[image_format]
+        )
+
+    def storage_of(self, field_file):
+        return field_file.storage
+
+    def stored_files(self):
+        """Relative paths of every file written under the temp MEDIA_ROOT."""
+        root = Path(self._temp_media)
+        return sorted(
+            str(path.relative_to(root)).replace("\\", "/")
+            for path in root.rglob("*")
+            if path.is_file()
+        )
+
+    def open_stored(self, field_file):
+        """Open the stored file of an image field as a loaded PIL image."""
+        handle = field_file.storage.open(field_file.name, "rb")
+        try:
+            image = Image.open(handle)
+            image.load()
+            return image
+        finally:
+            handle.close()
+
+    def watermark_rect(self, size):
+        """Expected watermark rectangle for a host image of ``size``."""
+        with Image.open(logo_path()) as logo:
+            logo_width, logo_height = logo.size
+        width, height = size
+        target_w = max(1, round(width * WATERMARK_WIDTH_RATIO))
+        target_h = max(1, round(logo_height * (target_w / logo_width)))
+        if target_h > height:
+            scale = height / logo_height
+            target_w = max(1, round(logo_width * scale))
+            target_h = max(1, round(logo_height * scale))
+        margin = round(width * WATERMARK_MARGIN_RATIO)
+        x = max(0, width - target_w - margin)
+        y = max(0, height - target_h - margin)
+        return x, y, target_w, target_h
+
+    # -- 1–2: both image paths produce watermarked output ------------------
+    def test_main_image_upload_produces_watermarked_output(self):
+        self.product.main_image = self.build_image("photo.jpg")
+        self.product.save()
+        self.product.refresh_from_db()
+
+        name = self.product.main_image.name
+        self.assertIn(WATERMARK_MARKER, Path(name).stem)
+        image = self.open_stored(self.product.main_image)
+        self.assertEqual(image.format, "JPEG")
+        # the logo really landed in the bottom-right corner
+        x, y, w, h = self.watermark_rect(image.size)
+        pixel = image.getpixel((x + w // 2, y + h // 2))
+        self.assertNotEqual(pixel[:3], self.HOST_COLOR)
+
+    def test_gallery_image_upload_is_watermarked(self):
+        gallery = ProductImage.objects.create(
+            product=self.product, image=self.build_image("gallery.jpg")
+        )
+        self.assertIn(WATERMARK_MARKER, Path(gallery.image.name).stem)
+        image = self.open_stored(gallery.image)
+        self.assertEqual(image.format, "JPEG")
+        x, y, w, h = self.watermark_rect(image.size)
+        pixel = image.getpixel((x + w // 2, y + h // 2))
+        self.assertNotEqual(pixel[:3], self.HOST_COLOR)
+
+    # -- 3: original preserved, output is a separate file ------------------
+    def test_original_upload_is_preserved_and_output_is_separate(self):
+        # Simulate the admin path: the upload is already committed to storage.
+        self.product.main_image.save(
+            "original.jpg", self.build_image("original.jpg"), save=False
+        )
+        original_name = self.product.main_image.name
+
+        self.product.save()
+        output_name = self.product.main_image.name
+
+        self.assertNotEqual(output_name, original_name)
+        self.assertIn(WATERMARK_MARKER, Path(output_name).stem)
+        self.assertTrue(self.storage_of(self.product.main_image).exists(original_name))
+        self.assertTrue(self.storage_of(self.product.main_image).exists(output_name))
+
+    # -- 4: no reprocessing on a plain re-save -----------------------------
+    def test_plain_resave_does_not_reprocess(self):
+        self.product.main_image = self.build_image()
+        self.product.save()
+        self.product.refresh_from_db()
+        files_before = self.stored_files()
+        name_before = self.product.main_image.name
+
+        self.product.title = "عنوان جدید"
+        self.product.save()
+        self.product.refresh_from_db()
+
+        self.assertEqual(self.stored_files(), files_before)
+        self.assertEqual(self.product.main_image.name, name_before)
+
+    # -- 5: replacing the image produces a new watermarked output ----------
+    def test_replacing_the_image_creates_a_new_watermarked_output(self):
+        self.product.main_image = self.build_image("first.jpg")
+        self.product.save()
+        self.product.refresh_from_db()
+        first_name = self.product.main_image.name
+
+        self.product.main_image.save(
+            "second.jpg", self.build_image("second.jpg"), save=False
+        )
+        self.product.save()
+        self.product.refresh_from_db()
+        second_name = self.product.main_image.name
+
+        self.assertNotEqual(second_name, first_name)
+        self.assertIn(WATERMARK_MARKER, Path(second_name).stem)
+        self.assertIn(WATERMARK_MARKER, Path(first_name).stem)
+        # the previous output is left untouched on disk
+        self.assertTrue(self.storage_of(self.product.main_image).exists(first_name))
+
+    # -- 5b: a file already marked as watermarked is never reprocessed -----
+    def test_already_marked_file_is_not_processed_again(self):
+        self.product.main_image = self.build_image()
+        self.product.save()
+        self.product.refresh_from_db()
+
+        # Simulate someone pointing the field at an existing watermarked file.
+        with self.product.main_image.open("rb") as handle:
+            copied = self.product.main_image.storage.save(
+                "products/main/copied_wm.jpg", ContentFile(handle.read())
+            )
+        files_before = self.stored_files()
+        self.product.main_image.name = copied
+        self.product.save()
+        self.product.refresh_from_db()
+
+        self.assertEqual(self.product.main_image.name, copied)
+        self.assertEqual(self.stored_files(), files_before)
+
+    # -- 6: dimensions are preserved ---------------------------------------
+    def test_dimensions_are_preserved(self):
+        for size in ((200, 150), (64, 128), (31, 31)):
+            with self.subTest(size=size):
+                product = Product.objects.create(title=f"محصول-{size[0]}")
+                product.main_image = self.build_image(size=size)
+                product.save()
+                product.refresh_from_db()
+                image = self.open_stored(product.main_image)
+                self.assertEqual(image.size, size)
+
+    # -- 7: formats and transparency ---------------------------------------
+    def test_png_transparency_is_preserved(self):
+        self.product.main_image = self.build_image(
+            "photo.png", size=(120, 90), image_format="PNG",
+            mode="RGBA", color=(255, 0, 0, 128),
+        )
+        self.product.save()
+        self.product.refresh_from_db()
+
+        self.assertTrue(self.product.main_image.name.endswith(".png"))
+        image = self.open_stored(self.product.main_image)
+        self.assertEqual(image.format, "PNG")
+        self.assertEqual(image.mode, "RGBA")
+        # a pixel far from the watermark keeps the original alpha
+        self.assertEqual(image.getpixel((2, 2)), (255, 0, 0, 128))
+
+    def test_jpeg_output_stays_rgb(self):
+        self.product.main_image = self.build_image("photo.jpeg")
+        self.product.save()
+        self.product.refresh_from_db()
+        image = self.open_stored(self.product.main_image)
+        self.assertEqual(image.format, "JPEG")
+        self.assertEqual(image.mode, "RGB")
+
+    def test_webp_output_is_watermarked_when_supported(self):
+        if "WEBP" not in Image.SAVE:
+            self.skipTest("this Pillow build has no WebP support")
+        self.product.main_image = self.build_image(
+            "photo.webp", image_format="WEBP"
+        )
+        self.product.save()
+        self.product.refresh_from_db()
+        self.assertTrue(self.product.main_image.name.endswith(".webp"))
+        image = self.open_stored(self.product.main_image)
+        self.assertEqual(image.format, "WEBP")
+        x, y, w, h = self.watermark_rect(image.size)
+        pixel = image.getpixel((x + w // 2, y + h // 2))
+        self.assertNotEqual(pixel[:3], self.HOST_COLOR)
+
+    # -- 8: a corrupt file never becomes the published image ---------------
+    def test_corrupt_file_is_rejected_and_not_registered(self):
+        self.product.main_image = SimpleUploadedFile(
+            "bad.jpg", b"not an image", content_type="image/jpeg"
+        )
+        with self.assertRaises(ValidationError):
+            self.product.save()
+
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.main_image.name)
+        self.assertEqual(self.stored_files(), [])
+
+    def test_unsupported_extension_is_rejected_on_save(self):
+        buffer = BytesIO()
+        Image.new("RGB", (10, 10), self.HOST_COLOR).save(buffer, format="GIF")
+        self.product.main_image = SimpleUploadedFile(
+            "anim.gif", buffer.getvalue(), content_type="image/gif"
+        )
+        with self.assertRaises(ValidationError):
+            self.product.save()
+
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.main_image.name)
+        self.assertEqual(self.stored_files(), [])
+
+    # -- 9: processing failure leaves no invalid reference -----------------
+    def test_processing_failure_leaves_no_model_reference(self):
+        with mock.patch(
+            "apps.catalog.watermark.watermark_image",
+            side_effect=OSError("disk exploded"),
+        ):
+            self.product.main_image = self.build_image()
+            with self.assertRaises(ValidationError):
+                self.product.save()
+
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.main_image.name)
+        self.assertEqual(self.stored_files(), [])
+
+    # -- 10: failed row write removes the fresh watermark output -----------
+    def test_failed_row_write_removes_watermark_output(self):
+        self.product.main_image.save(
+            "keepme.jpg", self.build_image("keepme.jpg"), save=False
+        )
+        original_name = self.product.main_image.name
+        files_before = self.stored_files()
+
+        with mock.patch(
+            "django.db.models.Model.save", side_effect=OSError("write failed")
+        ):
+            with self.assertRaises(OSError):
+                self.product.save()
+
+        # The watermark output was cleaned up; the (admin-style) original
+        # upload remains — documented as an acceptable admin-path orphan.
+        self.assertEqual(self.stored_files(), files_before)
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.main_image.name)
+
+    # -- 11: existing validation layers are untouched ----------------------
+    def test_size_and_extension_validation_still_apply(self):
+        oversized = Product(
+            title="بزرگ", slug="بزرگ-۱",
+            main_image=SimpleUploadedFile("big.jpg", b"x" * (MAX_IMAGE_SIZE_BYTES + 1)),
+        )
+        with self.assertRaises(ValidationError):
+            oversized.full_clean()
+
+        wrong_ext = Product(
+            title="نامعتبر", slug="نامعتبر-۱",
+            main_image=SimpleUploadedFile("evil.exe", b"not an image"),
+        )
+        with self.assertRaises(ValidationError):
+            wrong_ext.full_clean()
+
+        valid = Product(
+            title="معتبر", slug="معتبر-۱", main_image=self.build_image()
+        )
+        valid.full_clean()  # must not raise
+
+    # -- 12: slug behaviour survives the watermark hook --------------------
+    def test_slug_generation_still_works(self):
+        product = Product.objects.create(
+            title="دوربین", main_image=self.build_image()
+        )
+        product.refresh_from_db()
+        self.assertEqual(product.slug, "دوربین")
+        self.assertIn(WATERMARK_MARKER, Path(product.main_image.name).stem)
 
 
 class ProductListViewTest(TempMediaMixin, TestCase):
@@ -685,7 +1006,7 @@ class ProductGalleryRenderTest(TempMediaMixin, TestCase):
         self.assertNotContains(listing, "product-gallery.js")
 
 
-class ProductDetailAvailabilityTest(TestCase):
+class ProductDetailAvailabilityTest(TempMediaMixin, TestCase):
     """Product detail availability and effective price.
 
     Buyability comes from the *same* cart business rule
