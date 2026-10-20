@@ -20,7 +20,8 @@ from django.db.models import ProtectedError
 from django.test import TestCase
 from django.urls import reverse
 
-from apps.catalog.models import Product
+from apps.catalog.models import Category, Product
+from apps.orders.models import Order, OrderItem
 
 from .models import Supplier, SupplierProduct
 from .services.pricing import get_effective_price
@@ -294,27 +295,56 @@ class SupplierPricingValidationTest(TestCase):
 
 
 class FKBehaviorTest(TestCase):
-    """PROTECT on both FKs: supply/financial data is never silently deleted."""
+    """CASCADE on both FKs: deleting Product or Supplier cascades to
+    SupplierProduct rows. Both FKs are PROTECT in the old code, so these
+    tests pin the new CASCADE behavior instead."""
 
     def setUp(self):
         self.supplier = make_supplier()
         self.product = make_product()
-        SupplierProduct.objects.create(product=self.product, supplier=self.supplier)
+        make_supply(self.product, self.supplier)
 
-    def test_deleting_product_with_supply_rows_is_protected(self):
-        with self.assertRaises(ProtectedError):
-            self.product.delete()
+    def test_deleting_product_cascades_to_supplier_products(self):
+        product_pk = self.product.pk
+        self.product.delete()
+        self.assertFalse(
+            SupplierProduct.objects.filter(product_id=product_pk).exists()
+        )
+        self.assertTrue(Supplier.objects.filter(pk=self.supplier.pk).exists())
 
-    def test_deleting_supplier_with_supply_rows_is_protected(self):
-        with self.assertRaises(ProtectedError):
-            self.supplier.delete()
-
-    def test_deletion_works_after_supply_rows_are_removed(self):
-        SupplierProduct.objects.all().delete()
-        self.product.delete()  # no longer protected
+    def test_deleting_supplier_cascades_to_supplier_products(self):
+        supplier_pk = self.supplier.pk
         self.supplier.delete()
-        self.assertFalse(Product.objects.exists())
-        self.assertFalse(Supplier.objects.exists())
+        self.assertFalse(
+            SupplierProduct.objects.filter(supplier_id=supplier_pk).exists()
+        )
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
+
+    def test_delete_product_with_multiple_suppliers(self):
+        supplier_a = make_supplier(name="تأمین‌کننده آ")
+        supplier_b = make_supplier(name="تأمین‌کننده ب")
+        make_supply(self.product, supplier_a)
+        make_supply(self.product, supplier_b)
+        product_pk = self.product.pk
+        self.product.delete()
+        self.assertFalse(
+            SupplierProduct.objects.filter(product_id=product_pk).exists()
+        )
+        self.assertTrue(Supplier.objects.filter(pk=supplier_a.pk).exists())
+        self.assertTrue(Supplier.objects.filter(pk=supplier_b.pk).exists())
+
+    def test_delete_supplier_with_multiple_products(self):
+        product_a = make_product(title="محصول آ")
+        product_b = make_product(title="محصول ب")
+        make_supply(product_a, self.supplier)
+        make_supply(product_b, self.supplier)
+        supplier_pk = self.supplier.pk
+        self.supplier.delete()
+        self.assertFalse(
+            SupplierProduct.objects.filter(supplier_id=supplier_pk).exists()
+        )
+        self.assertTrue(Product.objects.filter(pk=product_a.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=product_b.pk).exists())
 
 
 class SupplierAdminTest(TestCase):
@@ -527,6 +557,10 @@ class EffectivePricingTest(TestCase):
 
     # --- open windows (NULL bounds) ----------------------------------------
 
+
+
+
+
     def test_open_window_on_both_sides_does_not_clamp(self):
         self._supply(min_selling_price=None, max_selling_price=None)
         self.assertEqual(get_effective_price(self.product), Decimal("1000000"))
@@ -622,12 +656,14 @@ class SupplierPriorityTest(TestCase):
         self.assertEqual(make_supplier(name="پایین", priority=-1).priority, -1)
 
     def test_priority_does_not_change_the_default_ordering(self):
-        """``Meta.ordering`` stays alphabetical; priority is selection-only."""
+        """Meta.ordering stays alphabetical; priority is selection-only."""
         make_supplier(name="ب", priority=10)
         make_supplier(name="الف", priority=0)
-        self.assertEqual(
-            list(Supplier.objects.values_list("name", flat=True)), ["الف", "ب"]
+        names = list(
+            Supplier.objects.filter(name__in=["الف", "ب"])
+            .values_list("name", flat=True)
         )
+        self.assertEqual(names, ["الف", "ب"])
 
     def test_priority_is_exposed_and_editable_in_admin(self):
         from apps.suppliers.admin import SupplierAdmin
@@ -635,6 +671,7 @@ class SupplierPriorityTest(TestCase):
         self.assertIn("priority", SupplierAdmin.list_display)
         self.assertIn("priority", SupplierAdmin.list_editable)
         self.assertNotEqual(SupplierAdmin.list_display[0], "priority")
+
 
     def test_admin_change_list_renders_priority_column(self):
         admin_user = User.objects.create_superuser(
@@ -645,5 +682,235 @@ class SupplierPriorityTest(TestCase):
         response = self.client.get(reverse("admin:suppliers_supplier_changelist"))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "اولویت")
+
+
+
+
+
+class TestOrderPreservation(TestCase):
+    """Orders and OrderItems must survive product/supplier deletion; FKs go NULL."""
+
+    def setUp(self):
+        admin_user = User.objects.create_superuser(
+            phone='09120000001', password='test-pass'
+        )
+        self.order = Order.objects.create(
+            user=admin_user,
+            number='ORD-20260920-00001',
+            full_name='آزمایشی',
+            phone='09120000000',
+            province='تهران',
+            city='تهران',
+            address='خیابان آزمایشی',
+            items_total=Decimal('2000000'),
+            total_price=Decimal('2000000'),
+        )
+        self.product = make_product(title='محصول حذف‌شده')
+        self.supplier = make_supplier(name='تأمین‌کننده حذف‌شده')
+        self.order_item = OrderItem.objects.create(
+            order=self.order,
+            product=self.product,
+            supplier=self.supplier,
+            product_title=self.product.title,
+            product_slug=self.product.slug,
+            supplier_name=self.supplier.name,
+            unit_price=Decimal('500000'),
+            quantity=Decimal('2'),
+            purchase_price=Decimal('500000'),
+            line_total=Decimal('1000000'),
+        )
+
+    def test_order_preserved_after_product_delete(self):
+        self.product.delete()
+        self.order.refresh_from_db()
+        self.assertTrue(Order.objects.filter(pk=self.order.pk).exists())
+        self.order_item.refresh_from_db()
+        self.assertIsNone(self.order_item.product_id)
+        self.assertEqual(self.order_item.product_title, self.product.title)
+
+    def test_order_preserved_after_supplier_delete(self):
+        self.supplier.delete()
+        self.order.refresh_from_db()
+        self.assertTrue(Order.objects.filter(pk=self.order.pk).exists())
+        self.order_item.refresh_from_db()
+        self.assertIsNone(self.order_item.supplier_id)
+        self.assertEqual(self.order_item.supplier_name, self.supplier.name)
+
+    def test_order_item_fks_are_null_after_delete(self):
+        self.product.delete()
+        self.order_item.refresh_from_db()
+        self.assertIsNone(self.order_item.product_id)
+        self.supplier.delete()
+        self.order_item.refresh_from_db()
+        self.assertIsNone(self.order_item.supplier_id)
+
+
+class TestAdminDeletion(TestCase):
+    """Standard Admin GET confirm -> POST delete flow (no custom override)."""
+
+    def _login(self):
+        self.admin_user = User.objects.create_superuser(
+            phone='09120000000', password='test-pass-123'
+        )
+        self.client.force_login(self.admin_user)
+
+    def test_delete_product_via_admin_confirm_then_delete(self):
+        self._login()
+        product = make_product(title='محصول حذف‌شوند')
+        response = self.client.get(
+            reverse('admin:catalog_product_delete', args=[product.pk])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'حذف')
+        self.assertTrue(Product.objects.filter(pk=product.pk).exists())
+        response = self.client.post(
+            reverse('admin:catalog_product_delete', args=[product.pk]),
+            {'post': '1', 'action': 'delete'},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Product.objects.filter(pk=product.pk).exists())
+        self.assertFalse(
+            SupplierProduct.objects.filter(product=product).exists()
+        )
+
+    def test_delete_supplier_via_admin_confirm_then_delete(self):
+        self._login()
+        supplier = make_supplier(name='تأمین‌کننده حذف‌شوند')
+        response = self.client.get(
+            reverse('admin:suppliers_supplier_delete', args=[supplier.pk])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'حذف')
+        self.assertTrue(Supplier.objects.filter(pk=supplier.pk).exists())
+        response = self.client.post(
+            reverse('admin:suppliers_supplier_delete', args=[supplier.pk]),
+            {'post': '1', 'action': 'delete'},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Supplier.objects.filter(pk=supplier.pk).exists())
+        self.assertFalse(
+            SupplierProduct.objects.filter(supplier=supplier).exists()
+        )
+
+
+class TestBulkDeletion(TestCase):
+    """Django Admin bulk-delete checkboxes: cascades to selected rows."""
+
+    def setUp(self):
+        self.supplier = make_supplier()
+        self.other_supplier = make_supplier(name='تأمین‌کننده دیگر')
+        self.product_a = make_product(title='محصول آ')
+        self.product_b = make_product(title='محصول ب')
+        make_supply(self.product_a, self.supplier)
+        make_supply(self.product_b, self.supplier)
+
+    def _login(self):
+        self.admin_user = User.objects.create_superuser(
+            phone='09120000000', password='test-pass-123'
+        )
+        self.client.force_login(self.admin_user)
+
+    def test_bulk_delete_products_cascades_to_supplier_products(self):
+        self._login()
+        url = reverse('admin:catalog_product_changelist')
+        response = self.client.post(
+            url,
+            {
+                'action': 'delete_selected',
+                'select_across': '1',
+                '_selected_action': [self.product_a.pk, self.product_b.pk],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post(
+            url,
+            {
+                'action': 'delete_selected',
+                'select_across': '1',
+                '_selected_action': [self.product_a.pk, self.product_b.pk],
+                'post': 'yes',
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(
+            Product.objects.filter(pk__in=[self.product_a.pk, self.product_b.pk]).exists()
+        )
+        self.assertFalse(
+            SupplierProduct.objects.filter(
+                product__in=[self.product_a, self.product_b]
+            ).exists()
+        )
+        self.assertTrue(Supplier.objects.filter(pk=self.supplier.pk).exists())
+        self.assertTrue(
+            Supplier.objects.filter(pk=self.other_supplier.pk).exists()
+        )
+
+    def test_bulk_delete_suppliers_cascades_to_supplier_rows(self):
+        self._login()
+        url = reverse('admin:suppliers_supplier_changelist')
+        response = self.client.post(
+            url,
+            {
+                'action': 'delete_selected',
+                'select_across': '1',
+                '_selected_action': [self.supplier.pk],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post(
+            url,
+            {
+                'action': 'delete_selected',
+                '_selected_action': [self.supplier.pk],
+                'post': 'yes',
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Supplier.objects.filter(pk=self.supplier.pk).exists())
+        self.assertFalse(
+            SupplierProduct.objects.filter(supplier=self.supplier).exists()
+        )
+        self.assertTrue(Supplier.objects.filter(pk=self.other_supplier.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.product_a.pk).exists())
+
+
+class TestRelationshipPreservation(TestCase):
+    """Category and other unrelated relations survive product/supplier deletion."""
+
+    def setUp(self):
+        self.category = Category.objects.create(name='دسته‌بندی آزمایشی')
+        self.product = make_product(title='محصول حذف‌شده')
+        self.supplier = make_supplier(name='تأمین‌کننده حذف‌شده')
+        admin_user2 = User.objects.create_superuser(
+            phone='09120000002', password='test-pass'
+        )
+        self.order = Order.objects.create(
+            user=admin_user2,
+            number='ORD-20260920-00002',
+            full_name='آزمایشی',
+            phone='09120000000',
+            province='تهران',
+            city='تهران',
+            address='خیابان آزمایشی',
+            items_total=Decimal('1000000'),
+            total_price=Decimal('1000000'),
+        )
+        OrderItem.objects.create(
+            order=self.order,
+            product=self.product,
+            supplier=self.supplier,
+            product_title=self.product.title,
+            product_slug=self.product.slug,
+            supplier_name=self.supplier.name,
+            unit_price=Decimal('500000'),
+            quantity=Decimal('2'),
+            line_total=Decimal('1000000'),
+        )
+        self.product.category = self.category
+        self.product.save()
+
+    def test_category_preserved_after_product_delete(self):
+        self.product.delete()
+        self.assertTrue(Category.objects.filter(pk=self.category.pk).exists())
 
 
