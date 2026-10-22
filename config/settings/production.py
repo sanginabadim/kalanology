@@ -13,6 +13,13 @@ DEBUG = False
 ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=[])
 
 # ---------------------------------------------------------------------------
+# SMS provider — production sends real OTPs via Kavenegar Verify Lookup.
+# The API key lives only in the KAVENEGAR_API_KEY environment variable;
+# a missing key raises a clear ImproperlyConfigured on first use.
+# ---------------------------------------------------------------------------
+SMS_SERVICE_CLASS = "apps.accounts.services.sms.KavenegarSMSService"
+
+# ---------------------------------------------------------------------------
 # Security foundations (safe defaults for a future real deployment)
 # ---------------------------------------------------------------------------
 SECURE_SSL_REDIRECT = env.bool("DJANGO_SECURE_SSL_REDIRECT", default=True)

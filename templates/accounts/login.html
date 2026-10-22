@@ -28,8 +28,20 @@
                         {% endif %}
                     </div>
 
-                    <button type="submit" class="btn btn-primary w-100">دریافت کد ورود</button>
+                    <button type="submit" class="btn btn-primary w-100" id="otp-request-btn">دریافت کد ورود</button>
                 </form>
+                <script>
+(function () {
+    "use strict";
+    var form = document.querySelector('form[method="post"]');
+    var btn = document.getElementById("otp-request-btn");
+    if (!form || !btn) { return; }
+    form.addEventListener("submit", function () {
+        btn.disabled = true;
+        btn.textContent = "در حال ارسال…";
+    });
+})();
+</script>
             </div>
         </div>
     </div>

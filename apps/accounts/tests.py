@@ -4,6 +4,10 @@ Phase 0: custom user model.
 Phase 1: phone/OTP authentication (forms, services, views, security).
 """
 
+import logging
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import timedelta
 from unittest import mock
 
@@ -16,6 +20,7 @@ from django.utils import timezone
 from .forms import OTPVerificationForm, PhoneRequestOTPForm
 from .models import OTPVerification
 from .services import otp as otp_service
+from .services import sms as sms_module
 
 User = get_user_model()
 
@@ -25,9 +30,15 @@ PHONE = "09123456789"
 class FakeSMSService:
     def __init__(self):
         self.last_code = None
+        self.codes = []  # every code that was "sent" — one entry per call
 
     def send_otp(self, phone, code):
         self.last_code = code
+        self.codes.append(code)
+
+    @property
+    def call_count(self):
+        return len(self.codes)
 
 
 class OTPBase(TestCase):
@@ -42,6 +53,42 @@ class OTPBase(TestCase):
 
     def request_otp(self, phone=PHONE, ip="127.0.0.1"):
         return otp_service.request_otp(phone=phone, ip_address=ip)
+
+    def request_otp_allowing_resend(self, phone=PHONE, ip="127.0.0.1"):
+        """Request an OTP while ageing existing records past the cooldown.
+
+        Used by the rate-limit tests: the 60s resend cooldown would block
+        the 2nd request for the *same* phone. Ageing the records by
+        ``cooldown + 1`` seconds keeps them inside the 10-minute phone and
+        1-hour IP rate-limit windows, so the rate-limit counters keep
+        counting exactly the same records as before.
+        """
+        self.pass_resend_cooldown()
+        return self.request_otp(phone=phone, ip=ip)
+
+    def age_otp_records(self, seconds):
+        """Shift every OTP timestamp backwards by ``seconds``.
+
+        Test-only clock control: ``created_at`` and ``expires_at`` are moved
+        together so each record keeps its original relative timing. No real
+        time is slept and no record is deleted.
+        """
+        delta = timedelta(seconds=seconds)
+        for otp in OTPVerification.objects.all():
+            otp.created_at -= delta
+            otp.expires_at -= delta
+            otp.save(update_fields=["created_at", "expires_at"])
+
+    def pass_resend_cooldown(self):
+        """Make the 60s resend cooldown expire without touching rate limits.
+
+        Only ``OTP_RESEND_COOLDOWN + 1`` seconds are moved back, so the
+        records stay *inside* the phone (10 min) and IP (1 h) rate-limit
+        windows — the rate-limit counters keep counting them exactly as
+        before. This keeps the cooldown test and the rate-limit test
+        independent of each other.
+        """
+        self.age_otp_records(int(otp_service.OTP_RESEND_COOLDOWN.total_seconds()) + 1)
 
 
 class CustomUserModelTest(TestCase):
@@ -155,9 +202,21 @@ class RequestOTPTest(OTPBase):
     def test_newer_otp_invalidates_previous_one(self):
         self.request_otp()
         first_code = self.sms_service.last_code
+        # The resend cooldown must not block this check: age the first
+        # record past the cooldown (still inside the rate-limit windows).
+        self.pass_resend_cooldown()
         self.request_otp()
+        self.assertNotEqual(self.sms_service.last_code, first_code)
         with self.assertRaises(otp_service.InvalidCode):
             otp_service.verify_otp(PHONE, first_code)
+
+    def test_previous_otp_is_marked_used_by_a_new_request(self):
+        self.request_otp()
+        first = OTPVerification.objects.get(phone=PHONE)
+        self.pass_resend_cooldown()
+        self.request_otp()
+        first.refresh_from_db()
+        self.assertTrue(first.is_used)
 
 
 class VerifyOTPTest(OTPBase):
@@ -223,19 +282,19 @@ class UserCreationTest(OTPBase):
 class PhoneRateLimitTest(OTPBase):
     def test_three_requests_allowed_then_fourth_blocked(self):
         for _ in range(3):
-            self.request_otp(phone=PHONE)
+            self.request_otp_allowing_resend(phone=PHONE)
         with self.assertRaises(otp_service.RateLimited):
-            self.request_otp(phone=PHONE)
+            self.request_otp_allowing_resend(phone=PHONE)
 
     def test_different_phone_is_not_blocked(self):
         for _ in range(3):
-            self.request_otp(phone=PHONE)
+            self.request_otp_allowing_resend(phone=PHONE)
         otp = self.request_otp(phone="09129999999")
         self.assertIsNotNone(otp)
 
     def test_window_reset_allows_new_request(self):
         for _ in range(3):
-            self.request_otp(phone=PHONE)
+            self.request_otp_allowing_resend(phone=PHONE)
         OTPVerification.objects.update(
             created_at=timezone.now() - timedelta(minutes=11)
         )
@@ -258,6 +317,26 @@ class IPRateLimitTest(OTPBase):
         )
         otp = self.request_otp(phone="09120000005", ip="10.20.30.40")
         self.assertIsNotNone(otp)
+
+    def test_cooldown_expiry_does_not_reset_the_ip_window(self):
+        """Passing the resend cooldown must not clear the IP counter.
+
+        Otherwise a single attacker could request a fresh code every 60
+        seconds forever without ever tripping the 5-per-hour IP limit.
+        """
+        for i in range(5):
+            self.request_otp_allowing_resend(phone=f"0912000000{i}", ip="10.20.30.40")
+
+        with self.assertRaises(otp_service.RateLimited):
+            self.request_otp_allowing_resend(phone="09120000005", ip="10.20.30.40")
+
+    def test_cooldown_blocked_request_does_not_consume_ip_budget(self):
+        """A request rejected by the cooldown creates no record, so it must
+        not count towards the IP rate limit either."""
+        self.request_otp(phone=PHONE, ip="10.20.30.40")
+        with self.assertRaises(otp_service.ResendTooSoon):
+            self.request_otp(phone=PHONE, ip="10.20.30.40")
+        self.assertEqual(OTPVerification.objects.count(), 1)
 
 
 class LoginViewTest(OTPBase):
@@ -290,7 +369,7 @@ class LoginViewTest(OTPBase):
 
     def test_phone_rate_limit_message_is_shown(self):
         for _ in range(3):
-            self.request_otp()
+            self.request_otp_allowing_resend()
         response = self.client.post(self.url, {"phone": PHONE})
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "حداکثر ۳ درخواست کد در ۱۰ دقیقه")
@@ -506,7 +585,9 @@ class GuestCheckoutRedirectTest(OTPBase):
         verify_target = response["Location"]
         get_response = self.client.get(verify_target)
         self.assertContains(get_response, 'name="next"')
-        self.request_otp()
+        # The login POST above already triggered the (fake) SMS provider, so
+        # the code is available — no second request is needed (it would be
+        # rejected by the resend cooldown).
         post_response = self.client.post(
             verify_target,
             {
@@ -527,3 +608,316 @@ class GuestCheckoutRedirectTest(OTPBase):
         response = self.client.get(f"{self.login_url}?next={self.checkout_url}")
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response["Location"], self.checkout_url)
+
+
+class KavenegarSMSServiceTest(SimpleTestCase):
+    """Kavenegar Verify Lookup provider tests (SDK mocked, no real SMS)."""
+
+    def _service(self):
+        from django.test import override_settings
+
+        service = sms_module.KavenegarSMSService()
+        self._override = override_settings(
+            KAVENEGAR_API_KEY="test-api-key",
+            KAVENEGAR_TEMPLATE="otp-login",
+        )
+        self._override.enable()
+        self.addCleanup(self._override.disable)
+        return service
+
+    def _call(self, service, return_value_or_exc, code="123456"):
+        with mock.patch.object(
+            sms_module.kavenegar.KavenegarAPI, "verify_lookup"
+        ) as verify_lookup_mock:
+            if isinstance(return_value_or_exc, Exception):
+                verify_lookup_mock.side_effect = return_value_or_exc
+            else:
+                verify_lookup_mock.return_value = return_value_or_exc
+            service.send_otp(PHONE, code)
+            return verify_lookup_mock.call_args
+
+    def test_success_posts_verify_lookup_contract(self):
+        service = self._service()
+        call_args = self._call(service, None)
+        args, kwargs = call_args
+        params = args[0]
+        self.assertEqual(params["receptor"], PHONE)
+        self.assertEqual(params["token"], "123456")
+        self.assertEqual(params["template"], "otp-login")
+        self.assertEqual(params["type"], "sms")
+
+    def test_api_error_raises_delivery_error(self):
+        service = self._service()
+        with self.assertRaises(sms_module.SMSDeliveryError):
+            self._call(service, sms_module.kavenegar.APIException("411"))
+
+    def test_invalid_key_is_a_delivery_error(self):
+        service = self._service()
+        with self.assertRaises(sms_module.SMSDeliveryError):
+            self._call(service, sms_module.kavenegar.APIException("401"))
+
+    def test_timeout_raises_ambiguous_error(self):
+        service = self._service()
+        with self.assertRaises(sms_module.SMSAmbiguousError):
+            self._call(service, sms_module.kavenegar.HTTPException("timeout"))
+
+    def test_network_error_raises_ambiguous_error(self):
+        service = self._service()
+        with self.assertRaises(sms_module.SMSAmbiguousError):
+            self._call(service, sms_module.kavenegar.HTTPException("refused"))
+
+    def test_unreadable_response_raises_ambiguous_error(self):
+        service = self._service()
+        # SDK converts JSON parse failures to HTTPException.
+        with self.assertRaises(sms_module.SMSAmbiguousError):
+            self._call(service, sms_module.kavenegar.HTTPException("invalid json"))
+
+    def test_missing_api_key_is_misconfigured(self):
+        from django.core.exceptions import ImproperlyConfigured
+        from django.test import override_settings
+
+        service = sms_module.KavenegarSMSService()
+        with override_settings(KAVENEGAR_API_KEY="", KAVENEGAR_TEMPLATE="otp-login"):
+            with self.assertRaises(ImproperlyConfigured):
+                service.send_otp(PHONE, "123456")
+
+    def test_missing_template_is_misconfigured(self):
+        from django.core.exceptions import ImproperlyConfigured
+        from django.test import override_settings
+
+        service = sms_module.KavenegarSMSService()
+        with override_settings(KAVENEGAR_API_KEY="t", KAVENEGAR_TEMPLATE=""):
+            with self.assertRaises(ImproperlyConfigured):
+                service.send_otp(PHONE, "123456")
+
+    def test_code_and_key_never_logged(self):
+        service = self._service()
+        with self.assertLogs("accounts.sms", level="INFO") as logs:
+            self._call(service, None, code="999999")
+        for line in logs.output:
+            self.assertNotIn("999999", line)
+            self.assertNotIn("test-api-key", line)
+class SMSFailurePolicyTest(OTPBase):
+    """request_otp must not leave a usable code behind on send failure."""
+
+    def test_definitive_failure_deletes_fresh_otp(self):
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSDeliveryError("ناموفق")
+        )
+        with self.assertRaises(otp_service.SMSUnavailable):
+            self.request_otp()
+        self.assertEqual(OTPVerification.objects.count(), 0)
+
+    def test_ambiguous_failure_disables_otp_without_resend(self):
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSAmbiguousError("مبهم")
+        )
+        with self.assertRaises(otp_service.SMSUnavailable):
+            self.request_otp()
+        otp = OTPVerification.objects.get(phone=PHONE)
+        self.assertTrue(otp.is_used)
+        with self.assertRaises(otp_service.AlreadyUsedCode):
+            otp_service.verify_otp(PHONE, "000000")
+
+    def test_ambiguous_error_carries_otp_id(self):
+        captured = {}
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSAmbiguousError("مبهم")
+        )
+        try:
+            self.request_otp()
+        except otp_service.SMSUnavailable as exc:
+            captured["cause"] = exc.__cause__
+        otp = OTPVerification.objects.get(phone=PHONE)
+        self.assertEqual(captured["cause"].otp_id, otp.id)
+
+    def test_view_shows_send_failure_without_500(self):
+        failing = FakeSMSService()
+        failing.send_otp = mock.Mock(
+            side_effect=sms_module.SMSDeliveryError("ارسال پیامک ناموفق بود")
+        )
+        with mock.patch(
+            "apps.accounts.services.otp.get_sms_service", return_value=failing
+        ):
+            response = self.client.post(reverse("accounts:login"), {"phone": PHONE})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "ارسال پیامک ناموفق بود")
+
+    def test_no_automatic_retry_after_a_failed_send(self):
+        """A failed send must not trigger an internal retry (extra SMS)."""
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSDeliveryError("ناموفق")
+        )
+        with self.assertRaises(otp_service.SMSUnavailable):
+            self.request_otp()
+        self.assertEqual(self.sms_service.send_otp.call_count, 1)
+
+    def test_no_automatic_retry_after_an_ambiguous_send(self):
+        """An ambiguous send must not be retried automatically either."""
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSAmbiguousError("مبهم")
+        )
+        with self.assertRaises(otp_service.SMSUnavailable):
+            self.request_otp()
+        self.assertEqual(self.sms_service.send_otp.call_count, 1)
+
+    def test_definitive_failure_keeps_the_previous_code_usable(self):
+        """The new code was never delivered — the old one must still work."""
+        self.request_otp()
+        first_code = self.sms_service.last_code
+        self.pass_resend_cooldown()
+
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSDeliveryError("ناموفق")
+        )
+        with self.assertRaises(otp_service.SMSUnavailable):
+            self.request_otp()
+
+        # The failed request left no record behind, and the previously
+        # issued code is still usable.
+        self.assertEqual(OTPVerification.objects.count(), 1)
+        user = otp_service.verify_otp(PHONE, first_code)
+        self.assertEqual(user.phone, PHONE)
+
+    def test_ambiguous_failure_never_leaves_a_usable_code(self):
+        self.request_otp()
+        first_code = self.sms_service.last_code
+        self.pass_resend_cooldown()
+
+        self.sms_service.send_otp = mock.Mock(
+            side_effect=sms_module.SMSAmbiguousError("مبهم")
+        )
+        with self.assertRaises(otp_service.SMSUnavailable):
+            self.request_otp()
+
+        # Neither the old code nor the ambiguous new one may authenticate.
+        with self.assertRaises(otp_service.OTPError):
+            otp_service.verify_otp(PHONE, first_code)
+
+
+class ResendCooldownTest(OTPBase):
+    """Idempotency: a second OTP request within the cooldown must not
+    send another SMS."""
+
+    def test_resend_too_soon_raises_and_no_new_sms(self):
+        self.request_otp()  # first request — SMS sent
+        first_code = self.sms_service.last_code
+
+        with self.assertRaises(otp_service.ResendTooSoon) as ctx:
+            self.request_otp()  # second request within 60s — blocked
+
+        self.assertIn("ثانیه", str(ctx.exception))
+        self.assertEqual(self.sms_service.last_code, first_code)  # no new SMS
+
+    def test_resend_too_soon_leaves_existing_otp_intact(self):
+        self.request_otp()
+        otp_before = OTPVerification.objects.get(phone=PHONE)
+
+        with self.assertRaises(otp_service.ResendTooSoon):
+            self.request_otp()
+
+        otp_after = OTPVerification.objects.get(phone=PHONE)
+        self.assertEqual(otp_before.id, otp_after.id)
+        self.assertFalse(otp_after.is_used)
+
+    def test_resend_allowed_once_the_cooldown_expired(self):
+        self.request_otp()
+        first_code = self.sms_service.last_code
+
+        # The cooldown is over, but the record is still inside the phone
+        # (10 min) and IP (1 h) rate-limit windows.
+        self.pass_resend_cooldown()
+        otp = self.request_otp()
+
+        self.assertIsNotNone(otp)
+        self.assertNotEqual(self.sms_service.last_code, first_code)
+        self.assertEqual(self.sms_service.call_count, 2)
+
+    def test_cooldown_block_does_not_send_a_second_sms(self):
+        self.request_otp()
+        with self.assertRaises(otp_service.ResendTooSoon):
+            self.request_otp()
+        self.assertEqual(self.sms_service.call_count, 1)
+
+    def test_cooldown_is_independent_of_the_phone_rate_limit(self):
+        """Passing the cooldown must not reset the phone rate-limit window.
+
+        The rate limit counts *requests* in a 10-minute window; ageing the
+        OTP timestamps to pass the 60s cooldown must keep those requests
+        counted — otherwise a user could bypass the 3-per-10-minutes limit
+        simply by resending every 60 seconds.
+        """
+        for _ in range(3):
+            self.request_otp_allowing_resend(phone=PHONE)
+
+        # All three requests are still inside the 10-minute phone window
+        # (they were only aged by 61 seconds).
+        with self.assertRaises(otp_service.RateLimited):
+            self.request_otp_allowing_resend(phone=PHONE)
+
+    def test_cooldown_blocked_request_is_not_counted_twice(self):
+        """A request rejected by the cooldown creates no new OTP record."""
+        self.request_otp()
+        self.assertEqual(OTPVerification.objects.count(), 1)
+        with self.assertRaises(otp_service.ResendTooSoon):
+            self.request_otp()
+        self.assertEqual(OTPVerification.objects.count(), 1)
+
+
+class MockSMSServiceSecurityTest(SimpleTestCase):
+    """Mock provider must never log the actual OTP code or API key."""
+
+    def test_code_and_key_never_logged(self):
+        from django.test import override_settings
+
+        with override_settings(DEBUG=True):
+            service = sms_module.MockSMSService()
+            with self.assertLogs("accounts.sms", level="INFO") as logs:
+                service.send_otp(PHONE, "999999")
+        for line in logs.output:
+            self.assertNotIn("999999", line)
+
+
+class OTPLogHygieneTest(OTPBase):
+    """No layer of the OTP flow may log the code itself."""
+
+    def _captured_records(self):
+        """Collect every log record emitted while the block runs."""
+        records = []
+
+        class _Collector(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Collector()
+        handler.setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        previous_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.setLevel, previous_level)
+        self.addCleanup(root.removeHandler, handler)
+        return records
+
+    def test_request_otp_does_not_log_the_code(self):
+        records = self._captured_records()
+        with mock.patch.object(
+            otp_service, "generate_code", return_value="314159"
+        ):
+            self.request_otp()
+        code = self.sms_service.last_code
+        self.assertEqual(code, "314159")
+        for record in records:
+            self.assertNotIn(code, record.getMessage())
+
+    def test_verify_otp_does_not_log_the_code(self):
+        with mock.patch.object(
+            otp_service, "generate_code", return_value="271828"
+        ):
+            self.request_otp()
+        code = self.sms_service.last_code
+        self.assertEqual(code, "271828")
+        records = self._captured_records()
+        otp_service.verify_otp(PHONE, code)
+        for record in records:
+            self.assertNotIn(code, record.getMessage())

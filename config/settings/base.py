@@ -99,6 +99,14 @@ WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
 # ---------------------------------------------------------------------------
+# SMS provider — credentials always come from the environment; no secret
+# may ever be hard-coded here. Development uses MockSMSService, production
+# uses KavenegarSMSService (Verify Lookup, template ``otp-login``).
+# ---------------------------------------------------------------------------
+KAVENEGAR_API_KEY = env("KAVENEGAR_API_KEY", default="")
+KAVENEGAR_TEMPLATE = env("KAVENEGAR_TEMPLATE", default="otp-login")
+
+# ---------------------------------------------------------------------------
 # Authorization
 # ---------------------------------------------------------------------------
 AUTH_USER_MODEL = "accounts.User"

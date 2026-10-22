@@ -68,6 +68,10 @@ def login_view(request):
             )
         except otp_service.RateLimited as exc:
             form.add_error("phone", str(exc))
+        except otp_service.ResendTooSoon as exc:
+            form.add_error("phone", str(exc))
+        except otp_service.SMSUnavailable as exc:
+            form.add_error("phone", str(exc))
         else:
             request.session[SESSION_PHONE_KEY] = phone
             verify_url = reverse("accounts:verify")
