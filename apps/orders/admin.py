@@ -1,4 +1,4 @@
-"""Admin for orders.
+﻿"""Admin for orders.
 
 An order is a document: everything except ``status`` is read-only here, and the
 order lines cannot be added or deleted by hand (they are created by checkout).
@@ -7,7 +7,7 @@ No dashboard, no reports, no bulk actions.
 
 from django.contrib import admin
 
-from .models import Order, OrderItem
+from .models import Order, OrderItem, Shipment
 
 ORDER_ITEM_FIELDS = (
     "product_title",
@@ -16,6 +16,7 @@ ORDER_ITEM_FIELDS = (
     "unit_price",
     "quantity",
     "line_total",
+    "shipping_share",
 )
 
 
@@ -37,7 +38,7 @@ class OrderItemInline(admin.TabularInline):
 class OrderAdmin(admin.ModelAdmin):
     """Orders with a hand-editable status and immutable snapshots."""
 
-    list_display = ("number", "user", "status", "total_price", "created_at")
+    list_display = ("number", "user", "status", "total_price", "shipping_total", "online_payable", "cod_due", "created_at")
     list_editable = ("status",)
     list_filter = ("status", "created_at")
     search_fields = ("number", "phone", "full_name", "user__phone")
@@ -55,6 +56,14 @@ class OrderAdmin(admin.ModelAdmin):
         "note",
         "items_total",
         "total_price",
+        "discount_total",
+        "items_net_total",
+        "shipping_online_total",
+        "shipping_cod_total",
+        "shipping_total",
+        "order_total",
+        "online_payable",
+        "cod_due",
         "created_at",
         "updated_at",
     )
@@ -74,7 +83,18 @@ class OrderAdmin(admin.ModelAdmin):
                 )
             },
         ),
-        ("مبالغ", {"fields": ("items_total", "total_price")}),
+        ("مبالغ", {"fields": (
+            "items_total",
+            "total_price",
+            "discount_total",
+            "items_net_total",
+            "shipping_online_total",
+            "shipping_cod_total",
+            "shipping_total",
+            "order_total",
+            "online_payable",
+            "cod_due",
+        )}),
         ("تاریخ‌ها", {"fields": ("created_at", "updated_at")}),
     )
     inlines = (OrderItemInline,)
@@ -84,10 +104,24 @@ class OrderAdmin(admin.ModelAdmin):
 class OrderItemAdmin(admin.ModelAdmin):
     """Order lines, handy for support/debugging."""
 
-    list_display = ("order", "product_title", "supplier_name", "quantity", "line_total")
+    list_display = ("order", "product_title", "supplier_name", "quantity", "line_total", "shipping_share")
     search_fields = ("product_title", "supplier_name", "order__number")
     list_select_related = ("order",)
     readonly_fields = ORDER_ITEM_FIELDS + ("order", "product", "supplier", "created_at")
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(Shipment)
+class ShipmentAdmin(admin.ModelAdmin):
+    """Shipments, one per (order, supplier) pair."""
+
+    list_display = ("order", "supplier_name", "status", "is_cod", "tracking_code", "created_at")
+    list_filter = ("status", "created_at")
+    search_fields = ("order__number", "supplier_name", "tracking_code")
+    list_select_related = ("order", "supplier")
+    readonly_fields = ("order", "supplier", "supplier_name", "is_cod", "created_at", "updated_at")
 
     def has_add_permission(self, request):
         return False

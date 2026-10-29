@@ -15,10 +15,10 @@
 <h1 class="h4 mb-3">تسویه حساب</h1>
 
 <div class="row g-4">
-    <div class="col-12 col-lg-7">
+    <div class="col-12 col-lg-8 mx-auto">
         <div class="card">
             <div class="card-body">
-                <h2 class="h6 mb-3">اطلاعات گیرنده</h2>
+                <h2 class="h6 mb-3">اطلاعات گیرنده و خلاصه سفارش</h2>
 
                 <form method="post" novalidate>
                     {% csrf_token %}
@@ -30,6 +30,7 @@
                     {% endif %}
 
                     {% for field in form %}
+                    {% if not field.name|slice:":15" == "shipping_method" %}
                     <div class="mb-3">
                         <label class="form-label" for="{{ field.id_for_label }}">
                             {{ field.label }}{% if field.field.required %} <span class="text-danger" aria-hidden="true">*</span>{% endif %}
@@ -42,46 +43,119 @@
                         <div class="text-danger small mt-1">{{ error }}</div>
                         {% endfor %}
                     </div>
+                    {% endif %}
                     {% endfor %}
 
-                    <button type="submit" class="btn btn-primary w-100">
+                    <hr class="my-3">
+
+                    <h3 class="h6 mb-2">اقلام سفارش</h3>
+                    <ul class="list-group list-group-flush mb-3">
+                        {% for line in lines %}
+                        <li class="list-group-item d-flex justify-content-between align-items-start gap-2 px-0">
+                            <span>
+                                {{ line.product.title }}
+                                <span class="text-muted small">× {{ line.quantity|persian_digits }}</span>
+                            </span>
+                            <span class="price text-nowrap">{{ line.line_total|money }}</span>
+                        </li>
+                        {% endfor %}
+                    </ul>
+
+                    {% if shipping_options %}
+                    <hr class="my-3">
+                    <h3 class="h6 mb-2">هزینهٔ ارسال</h3>
+                    {% for opt in shipping_options %}
+                    <div class="mb-3" data-supplier-id="{{ opt.supplier_id }}" data-shipping-cost="{{ opt.shipping_cost }}" data-is-cod="{{ opt.is_cod|yesno:'true,false' }}">
+                        <p class="mb-1 fw-bold small">{{ opt.supplier_name }}</p>
+                        <p class="mb-1 small text-muted">هزینهٔ ارسال: {{ opt.shipping_cost|money }}</p>
+                        {% if opt.is_cod %}
+                        <div class="form-check">
+                            <input class="form-check-input shipping-method-radio" type="radio" name="shipping_method_{{ opt.supplier_id }}" id="online_{{ opt.supplier_id }}" value="online" checked>
+                            <label class="form-check-label" for="online_{{ opt.supplier_id }}">پرداخت ارسال آنلاین</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input shipping-method-radio" type="radio" name="shipping_method_{{ opt.supplier_id }}" id="cod_{{ opt.supplier_id }}" value="cod">
+                            <label class="form-check-label" for="cod_{{ opt.supplier_id }}">پس‌کرایه</label>
+                        </div>
+                        <div class="cod-message text-warning small mt-1" style="display:none;">
+                            مبلغ ارسال پستی درب منزل گرفته خواهد شد
+                        </div>
+                        {% else %}
+                        <input type="hidden" name="shipping_method_{{ opt.supplier_id }}" value="online">
+                        <p class="small text-muted mb-0">ارسال آنلاین</p>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                    {% endif %}
+
+                    <hr class="my-3">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <span>جمع کالاها</span>
+                        <span class="price text-nowrap">{{ summary.total_price|money }}</span>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center mt-1" id="row-shipping-online">
+                        <span>هزینهٔ ارسال آنلاین</span>
+                        <span class="price text-nowrap" id="shipping-online-total">0</span>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center mt-2 fw-bold">
+                        <span>مبلغ قابل پرداخت آنلاین</span>
+                        <span class="price h5 mb-0" id="online-payable-total">{{ summary.total_price|money }}</span>
+                    </div>
+                    <p class="text-muted small mb-0 mt-2">
+                        مبلغ نهایی هنگام ثبت سفارش روی سرور محاسبه می‌شود.
+                    </p>
+
+                    <button type="submit" class="btn btn-primary w-100 mt-3">
                         <i class="bi bi-bag-check" aria-hidden="true"></i> ثبت سفارش
                     </button>
                 </form>
+
+                <script>
+                (function() {
+                    function updateSummary() {
+                        var itemsTotal = {{ summary.total_price|default:0 }};
+                        var shippingOnline = 0;
+                        var shippingCod = 0;
+                        document.querySelectorAll('[data-supplier-id]').forEach(function(el) {
+                            var cost = parseFloat(el.getAttribute('data-shipping-cost')) || 0;
+                            var isCod = el.getAttribute('data-is-cod') === 'true';
+                            var supplierId = el.getAttribute('data-supplier-id');
+                            var radio = document.querySelector('input[name="shipping_method_' + supplierId + '"]:checked');
+                            var choice = radio ? radio.value : 'online';
+                            if (choice === 'cod' && isCod) {
+                                shippingCod += cost;
+                            } else {
+                                shippingOnline += cost;
+                            }
+                        });
+                        var onlinePayable = itemsTotal + shippingOnline;
+                        var codDue = shippingCod;
+                        document.getElementById('shipping-online-total').textContent = shippingOnline.toLocaleString('fa-IR');
+                        document.getElementById('online-payable-total').textContent = onlinePayable.toLocaleString('fa-IR');
+
+                        // Toggle visibility of shipping online row
+                        var rowOnline = document.getElementById('row-shipping-online');
+                        if (rowOnline) rowOnline.style.display = (shippingOnline > 0) ? '' : 'none';
+                    }
+                    document.querySelectorAll('.shipping-method-radio').forEach(function(radio) {
+                        radio.addEventListener('change', function() {
+                            var supplierDiv = this.closest('[data-supplier-id]');
+                            var codMsg = supplierDiv.querySelector('.cod-message');
+                            if (codMsg) {
+                                codMsg.style.display = (this.value === 'cod') ? 'block' : 'none';
+                            }
+                            updateSummary();
+                        });
+                    });
+                    updateSummary();
+                })();
+                </script>
+
+                <a class="btn btn-outline-secondary btn-sm mt-3" href="{% url 'cart:detail' %}">
+                    بازگشت به سبد خرید
+                </a>
             </div>
         </div>
-    </div>
-
-    <div class="col-12 col-lg-5">
-        <div class="card">
-            <div class="card-body">
-                <h2 class="h6 mb-3">خلاصه سفارش</h2>
-
-                <ul class="list-group list-group-flush mb-3">
-                    {% for line in lines %}
-                    <li class="list-group-item d-flex justify-content-between align-items-start gap-2 px-0">
-                        <span>
-                            {{ line.product.title }}
-                            <span class="text-muted small">× {{ line.quantity|persian_digits }}</span>
-                        </span>
-                        <span class="price text-nowrap">{{ line.line_total|money }}</span>
-                    </li>
-                    {% endfor %}
-                </ul>
-
-                <div class="d-flex justify-content-between align-items-center">
-                    <span class="fw-bold">مبلغ قابل پرداخت</span>
-                    <span class="price h5 mb-0">{{ summary.total_price|money }}</span>
-                </div>
-                <p class="text-muted small mb-0 mt-2">
-                    مبلغ نهایی هنگام ثبت سفارش روی سرور محاسبه می‌شود.
-                </p>
-            </div>
-        </div>
-
-        <a class="btn btn-outline-secondary btn-sm mt-3" href="{% url 'cart:detail' %}">
-            بازگشت به سبد خرید
-        </a>
     </div>
 </div>
 {% endblock %}

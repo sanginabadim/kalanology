@@ -20,6 +20,24 @@ TEXT_WIDGET = {"class": "form-control"}
 class CheckoutForm(forms.Form):
     """Validate the recipient details of an order."""
 
+    def __init__(self, *args, shipping_options=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.shipping_options = shipping_options or []
+        for opt in self.shipping_options:
+            sid = opt["supplier_id"]
+            choices = [("online", "پرداخت آنلاین")]
+            if opt.get("is_cod"):
+                choices.append(("cod", "پس‌کرایه"))
+            field = forms.ChoiceField(
+                choices=choices,
+                initial="online",
+                required=False,
+                widget=forms.RadioSelect,
+                label=f"روش ارسال — {opt['supplier_name']}",
+            )
+            field.empty_value = "online"
+            self.fields[f"shipping_method_{sid}"] = field
+
     full_name = forms.CharField(
         max_length=150,
         label="نام گیرنده",

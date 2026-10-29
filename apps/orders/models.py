@@ -64,8 +64,57 @@ class Order(models.Model):
     items_total = models.DecimalField(
         max_digits=14, decimal_places=0, verbose_name="جمع کالاها"
     )
+    # total_price: kept for backward compatibility with existing code,
+    # tests and consumers. Equals order_total in the new model.
     total_price = models.DecimalField(
-        max_digits=14, decimal_places=0, verbose_name="مبلغ کل"
+        max_digits=14, decimal_places=0, default=0, verbose_name="مبلغ کل"
+    )
+    # discount_total: total discount applied (0 if no discount policy).
+    discount_total = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        default=0,
+        verbose_name="مبلغ تخفیف",
+    )
+    # items_net_total: items_total - discount_total.
+    items_net_total = models.DecimalField(
+        max_digits=14, decimal_places=0, default=0, verbose_name="مجموع کالا پس از تخفیف"
+    )
+    # shipping snapshot: split online (paid at checkout) and COD (paid at
+    # delivery).
+    shipping_online_total = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        default=0,
+        verbose_name="هزینه ارسال آنلاین",
+    )
+    shipping_cod_total = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        default=0,
+        verbose_name="هزینه ارسال پس‌کرایه",
+    )
+    # Derived totals.
+    shipping_total = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        default=0,
+        verbose_name="مجموع هزینه ارسال",
+    )
+    order_total = models.DecimalField(
+        max_digits=14, decimal_places=0, default=0, verbose_name="مبلغ کل سفارش"
+    )
+    # Amount that must be paid online at the gateway (products net + online
+    # shipping). This is the amount sent to ZarinPal in Request.
+    online_payable = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        default=0,
+        verbose_name="مبلغ قابل پرداخت آنلاین",
+    )
+    # Amount collected at delivery for shipping only (COD shipping).
+    cod_due = models.DecimalField(
+        max_digits=14, decimal_places=0, default=0, verbose_name="مبلغ پس‌کرایه ارسال"
     )
 
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
@@ -154,6 +203,14 @@ class OrderItem(models.Model):
     line_total = models.DecimalField(
         max_digits=14, decimal_places=0, verbose_name="جمع این قلم"
     )
+    # shipping_share: portion of the supplier's shipping cost assigned to
+    # this line, snapshotted at checkout (Phase 6).
+    shipping_share = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        default=0,
+        verbose_name="سهم هزینه ارسال",
+    )
 
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
 
@@ -187,3 +244,66 @@ class OrderItem(models.Model):
 
     def __str__(self):
         return f"{self.product_title} × {self.quantity}"
+
+
+class ShipmentStatus(models.TextChoices):
+    """Lifecycle of a shipment."""
+
+    PENDING = "pending", "در انتظار"
+    SHIPPED = "shipped", "ارسال شده"
+    DELIVERED = "delivered", "تحویل شده"
+    RETURNED = "returned", "مرجوع"
+
+
+class Shipment(models.Model):
+    """One shipment per (order, supplier) pair."""
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="shipments",
+        verbose_name="سفارش",
+    )
+    supplier = models.ForeignKey(
+        "suppliers.Supplier",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="shipments",
+        verbose_name="تأمین‌کننده",
+    )
+    supplier_name = models.CharField(
+        max_length=150, blank=True, default="", verbose_name="نام تأمین‌کننده"
+    )
+    tracking_code = models.CharField(
+        max_length=64, blank=True, default="", verbose_name="کد رهگیری"
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=ShipmentStatus.choices,
+        default=ShipmentStatus.PENDING,
+        verbose_name="وضعیت",
+    )
+    # Whether the customer chose cash-on-delivery for this shipment's shipping
+    # cost. Snapshotted at checkout (Phase 6).
+    is_cod = models.BooleanField(
+        default=False,
+        verbose_name="پس‌کرایه",
+        help_text="اگر true، هزینهٔ ارسال این محموله در زمان تحویل دریافت می‌شود.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="به‌روزرسانی شده")
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        verbose_name = "ارسال"
+        verbose_name_plural = "ارسال‌ها"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "supplier"],
+                name="orders_shipment_unique_order_supplier",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.order.number} — {self.supplier_name}"

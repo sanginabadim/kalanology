@@ -37,6 +37,26 @@ class Supplier(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="بهروزرسانی شده")
 
+    # --- shipping configuration (Phase 6) ---
+    # Fixed cost the store pays this supplier for shipping one eligible
+    # order line (not per unit).
+    shipping_cost = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        verbose_name="هزینه ارسال ثابت",
+        help_text="همان تعداد تومان که برای ارسال محصولات این تأمین‌کننده هزینه است؛ برای تمام یکتای یک سفارش.",
+    )
+    # If True, the shipping cost is collected from the recipient at delivery
+    # (cash on delivery). If False, the shipping cost is charged online at
+    # checkout. Default False.
+    shipping_is_cod = models.BooleanField(
+        default=False,
+        verbose_name="پس‌کرایی هزینه ارسال",
+        help_text="اگر true، هزینه ارسال در زمان تحویل دریافت می‌شود؛ در غیر این صورت در مرحله خرید آنلاین پرداخت می‌شود.",
+    )
+
     class Meta:
         ordering = ["name"]
         verbose_name = "تأمین‌کننده"
@@ -121,6 +141,26 @@ class SupplierProduct(models.Model):
     is_active = models.BooleanField(default=True, verbose_name="فعال")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="بهروزرسانی شده")
+
+    # --- shipping configuration (Phase 6) ---
+    # Fixed cost the store pays this supplier for shipping one eligible
+    # order line (not per unit).
+    shipping_cost = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        verbose_name="هزینه ارسال ثابت",
+        help_text="همان تعداد تومان که برای ارسال محصولات این تأمین‌کننده هزینه است؛ برای تمام یکتای یک سفارش.",
+    )
+    # If True, the shipping cost is collected from the recipient at delivery
+    # (cash on delivery). If False, the shipping cost is charged online at
+    # checkout. Default False.
+    shipping_is_cod = models.BooleanField(
+        default=False,
+        verbose_name="پس‌کرایی هزینه ارسال",
+        help_text="اگر true، هزینه ارسال در زمان تحویل دریافت می‌شود؛ در غیر این صورت در مرحله خرید آنلاین پرداخت می‌شود.",
+    )
 
     class Meta:
         ordering = ["product_id", "supplier_id"]

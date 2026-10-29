@@ -21,17 +21,24 @@ from django.db.models import ProtectedError
 from django.test import Client, TestCase
 from django.urls import reverse
 
+from apps.cart.models import CartItem
+from apps.cart.services.cart import get_or_create_user_cart
 from apps.catalog.models import Product
 from apps.suppliers.models import Supplier, SupplierProduct
 
 from .forms import CheckoutForm
-from .models import Order, OrderItem, OrderStatus
+from .models import Order, OrderItem, OrderStatus, Shipment
 from .services.checkout import EMPTY_CART_MESSAGE, CheckoutError, place_order
 from .services.numbering import build_order_number, placeholder_number
 
 User = get_user_model()
 
 PRICE = Decimal("1000000")
+
+
+class FakeRequest:
+    def __init__(self, user):
+        self.user = user
 COST = Decimal("500000")
 PHONE = "09123456789"
 PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -58,6 +65,7 @@ def make_product(title="محصول سفارش", **kwargs):
 
 
 def make_supplier(name="تأمین‌کننده سفارش", **kwargs):
+    kwargs.setdefault("shipping_cost", 0)
     return Supplier.objects.create(name=name, **kwargs)
 
 
@@ -65,6 +73,7 @@ def make_supply(product, supplier, **kwargs):
     defaults = {
         "supplier_cost": COST,
         "availability": SupplierProduct.Availability.AVAILABLE,
+        "shipping_cost": 0,
     }
     defaults.update(kwargs)
     return SupplierProduct.objects.create(product=product, supplier=supplier, **defaults)
@@ -625,4 +634,203 @@ class OrderPagesTest(TestCase):
 # === CONTINUE ===
 
 
+class ShippingCheckoutTest(TestCase):
+    """Phase 6 shipping: online vs COD checkout flows."""
 
+    def setUp(self):
+        self.user = make_user(phone=PHONE)
+        self.client.force_login(self.user)
+        self.product, self.supplier, self.supply = make_purchasable()
+        self.checkout_url = reverse("orders:checkout")
+
+    def _fill(self):
+        fill_cart(self.client, self.product)
+
+    def test_online_shipping_single_supplier(self):
+        self._fill()
+        self.supplier.shipping_cost = 5000
+        self.supplier.shipping_is_cod = False
+        self.supplier.save()
+        self.supply.shipping_cost = 5000
+        self.supply.save()
+
+        response = self.client.post(
+            self.checkout_url,
+            dict(RECIPIENT, **{f"shipping_method_{self.supplier.pk}": "online"}),
+        )
+        self.assertEqual(response.status_code, 302)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_online_total, 5000)
+        self.assertEqual(order.shipping_cod_total, 0)
+        self.assertEqual(order.cod_due, 0)
+        self.assertEqual(order.shipping_total, 5000)
+        self.assertEqual(order.order_total, PRICE + 5000)
+        self.assertEqual(order.online_payable, PRICE + 5000)
+        self.assertEqual(order.total_price, PRICE)
+        self.assertEqual(order.items_total, PRICE)
+
+    def test_cod_shipping_single_supplier(self):
+        self._fill()
+        self.supplier.shipping_cost = 5000
+        self.supplier.shipping_is_cod = True
+        self.supplier.save()
+        self.supply.shipping_cost = 5000
+        self.supply.shipping_is_cod = True
+        self.supply.save()
+
+        response = self.client.post(
+            self.checkout_url,
+            dict(RECIPIENT, **{f"shipping_method_{self.supplier.pk}": "cod"}),
+        )
+        self.assertEqual(response.status_code, 302)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_online_total, 0)
+        self.assertEqual(order.shipping_cod_total, 5000)
+        self.assertEqual(order.cod_due, 5000)
+        self.assertEqual(order.shipping_total, 5000)
+        self.assertEqual(order.order_total, PRICE + 5000)
+        self.assertEqual(order.online_payable, PRICE)
+        self.assertEqual(order.total_price, PRICE)
+        shipment = Shipment.objects.get(order=order)
+        self.assertTrue(shipment.is_cod)
+
+    def test_cod_rejected_for_non_cod_supplier(self):
+        self._fill()
+        self.supplier.shipping_cost = 5000
+        self.supplier.shipping_is_cod = False
+        self.supplier.save()
+        self.supply.shipping_cost = 5000
+        self.supply.save()
+
+        response = self.client.post(
+            self.checkout_url,
+            dict(RECIPIENT, **{f"shipping_method_{self.supplier.pk}": "cod"}),
+            follow=True,
+        )
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(Shipment.objects.count(), 0)
+
+    def test_zero_shipping_cost_valid(self):
+        self._fill()
+        self.supplier.shipping_cost = 0
+        self.supplier.save()
+        self.supply.shipping_cost = 0
+        self.supply.save()
+
+        response = self.client.post(self.checkout_url, RECIPIENT)
+        self.assertEqual(response.status_code, 302)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_total, 0)
+        self.assertEqual(order.online_payable, PRICE)
+
+    def test_none_shipping_cost_rejected(self):
+        self._fill()
+        self.supplier.shipping_cost = None
+        self.supplier.save()
+        self.supply.shipping_cost = None
+        self.supply.save()
+
+        response = self.client.post(self.checkout_url, RECIPIENT, follow=True)
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_single_charge_per_supplier(self):
+        self._fill()
+        fill_cart(self.client, self.product)
+        self.supplier.shipping_cost = 5000
+        self.supplier.save()
+        self.supply.shipping_cost = 5000
+        self.supply.save()
+
+        response = self.client.post(self.checkout_url, RECIPIENT)
+        self.assertEqual(response.status_code, 302)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_total, 5000)
+
+
+class ShippingPricingTest(TestCase):
+    def test_resolve_shipping_cost_zero_vs_none(self):
+        from apps.orders.services.pricing import resolve_shipping_cost
+
+        supplier = make_supplier(shipping_cost=0)
+        sp = make_supply(make_product(), supplier, shipping_cost=0)
+        self.assertEqual(resolve_shipping_cost(supplier, sp), 0)
+
+        supplier2 = make_supplier(shipping_cost=None)
+        sp2 = make_supply(make_product(), supplier2, shipping_cost=None)
+        self.assertIsNone(resolve_shipping_cost(supplier2, sp2))
+
+        sp3 = make_supply(make_product(), supplier, shipping_cost=5000)
+        self.assertEqual(resolve_shipping_cost(supplier, sp3), 5000)
+
+    def test_calculate_allocations_single(self):
+        from apps.orders.services.pricing import calculate_shipping_allocations
+
+        supplier = make_supplier(shipping_cost=5000)
+        sp = make_supply(make_product(), supplier, shipping_cost=5000)
+        lines = [
+            {"supplier_id": supplier.pk, "supplier": supplier, "supplier_product": sp, "quantity": 2, "is_free_shipping": False},
+        ]
+        result = calculate_shipping_allocations(lines)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["shipping_cost"], 5000)
+        self.assertEqual(result[0]["allocations"], [5000])
+
+    def test_is_cod(self):
+        from apps.orders.services.pricing import is_cod
+
+        s = make_supplier(shipping_is_cod=True)
+        self.assertTrue(is_cod(s))
+        self.assertFalse(is_cod(None))
+
+class ShippingMultiSupplierTest(TestCase):
+    """Multi-supplier checkout with mixed online/COD shipping."""
+
+    def setUp(self):
+        self.user = make_user(phone=PHONE)
+        self.client.force_login(self.user)
+        self.product1, self.supplier1, self.supply1 = make_purchasable(title="محصول اول")
+        self.product2, self.supplier2, self.supply2 = make_purchasable(title="محصول دوم")
+        self.checkout_url = reverse("orders:checkout")
+
+    def test_multi_supplier_mixed_shipping(self):
+        fill_cart(self.client, self.product1)
+        fill_cart(self.client, self.product2)
+
+        self.supplier1.shipping_cost = 3000
+        self.supplier1.shipping_is_cod = False
+        self.supplier1.save()
+        self.supply1.shipping_cost = 3000
+        self.supply1.save()
+
+        self.supplier2.shipping_cost = 7000
+        self.supplier2.shipping_is_cod = True
+        self.supplier2.save()
+        self.supply2.shipping_cost = 7000
+        self.supply2.shipping_is_cod = True
+        self.supply2.save()
+
+        response = self.client.post(
+            self.checkout_url,
+            dict(
+                RECIPIENT,
+                **{
+                    f"shipping_method_{self.supplier1.pk}": "online",
+                    f"shipping_method_{self.supplier2.pk}": "cod",
+                },
+            ),
+        )
+        self.assertEqual(response.status_code, 302)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_online_total, 3000)
+        self.assertEqual(order.shipping_cod_total, 7000)
+        self.assertEqual(order.cod_due, 7000)
+        self.assertEqual(order.shipping_total, 10000)
+        self.assertEqual(order.online_payable, PRICE * 2 + 3000)
+        self.assertEqual(order.order_total, PRICE * 2 + 10000)
+        self.assertEqual(order.total_price, PRICE * 2)
+        self.assertEqual(order.items_total, PRICE * 2)
+
+        s1 = Shipment.objects.get(order=order, supplier=self.supplier1)
+        s2 = Shipment.objects.get(order=order, supplier=self.supplier2)
+        self.assertFalse(s1.is_cod)
+        self.assertTrue(s2.is_cod)

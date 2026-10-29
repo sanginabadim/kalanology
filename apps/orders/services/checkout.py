@@ -1,24 +1,4 @@
-"""Checkout — turn the current cart into an order (Phase 6).
-
-The whole operation is one transaction:
-
-    read + revalidate the cart  →  create the order  →  create its items
-                                →  empty the cart
-
-If any step fails, everything is rolled back: there is never a half-written
-order and never a half-emptied cart. Re-posting the same form after a success
-cannot create a second order, because the cart is already empty by then (no
-separate idempotency key is used in this phase).
-
-Revalidation is deliberately strict and reuses Phase 5/4 only:
-
-* every line must still be purchasable (active product, effective supplier,
-  effective price). If even one line is not, the whole checkout is refused and
-  the user is sent back to the cart with the offending product names;
-* prices are always read fresh from the Phase 4 services, so a price change
-  between viewing and placing the order is honoured — and no price sent by the
-  client is ever trusted.
-"""
+﻿"""Checkout — turn the current cart into an order (Phase 6)."""
 
 from decimal import Decimal
 
@@ -27,12 +7,14 @@ from django.db import transaction
 from apps.cart.models import Cart
 from apps.cart.services.cart import clear_cart, get_cart_lines
 
-from ..models import Order, OrderItem, OrderStatus
+from ..models import Order, OrderItem, OrderStatus, Shipment
 from .numbering import build_order_number, placeholder_number
+from .pricing import calculate_shipping_allocations
 
 EMPTY_CART_MESSAGE = "سبد خرید شما خالی است."
 UNAVAILABLE_MESSAGE = "این کالاها در حال حاضر قابل خرید نیستند: {titles}"
 ORDER_NUMBER_ERROR = "شماره سفارش ساخته نشد؛ دوباره تلاش کنید."
+UNDEFINED_SHIPPING_MESSAGE = "هزینهٔ ارسال برای برخی کالاها تعریف نشده است."
 
 
 class CheckoutError(Exception):
@@ -43,18 +25,13 @@ def _unavailable_titles(lines):
     return [line.product.title for line in lines if not line.is_available]
 
 
-def _build_items(order, lines):
-    """Return unsaved ``OrderItem`` rows carrying the full snapshot.
-
-    Every value comes from the cart line, which was calculated from the Phase 4
-    services a moment earlier in this very request: no pricing or supplier
-    logic is duplicated here, and no extra query is spent re-reading rows that
-    were just loaded.
-    """
+def _build_items(order, lines, allocation_map):
+    """Return unsaved ``OrderItem`` rows carrying the full snapshot."""
     items = []
     for line in lines:
         supplier_product = line.supplier_product
         supplier = supplier_product.supplier if supplier_product else None
+        share = allocation_map.get(id(line), Decimal("0"))
         items.append(
             OrderItem(
                 order=order,
@@ -72,28 +49,17 @@ def _build_items(order, lines):
                 unit_price=line.unit_price,
                 quantity=line.quantity,
                 line_total=line.line_total,
+                shipping_share=share,
             )
         )
     return items
 
 
 def place_order(request, user, data):
-    """Create an order for ``user`` from the current cart, then empty it.
-
-    ``data`` is ``CheckoutForm.cleaned_data``: recipient details only — there is
-    no money field the client could tamper with.
-    """
+    """Create an order for ``user`` from the current cart, then empty it."""
     with transaction.atomic():
-        # Serialize concurrent checkouts on the cart itself: the second request
-        # blocks here until the first one commits, then sees an empty cart and
-        # is refused — two orders for one cart are impossible. (``select_for_update``
-        # is a no-op on SQLite but correct on PostgreSQL; the sequential
-        # revalidation below is the safety net on every backend.)
         Cart.objects.select_for_update().filter(user=user).first()
 
-        # Re-read the cart right here. This single call re-runs supplier
-        # selection and pricing through Phase 4, so the amounts frozen below are
-        # the current ones, and an unavailable line is caught before any write.
         lines = get_cart_lines(request)
         if not lines:
             raise CheckoutError(EMPTY_CART_MESSAGE)
@@ -105,6 +71,76 @@ def place_order(request, user, data):
             )
 
         total = sum((line.line_total for line in lines), Decimal("0"))
+
+        # --- shipping cost calculation (Phase 6) ---
+        alloc_lines = []
+        for line in lines:
+            sp = line.supplier_product
+            supplier = sp.supplier if sp else None
+            alloc_lines.append({
+                "supplier_id": supplier.pk if supplier else None,
+                "supplier": supplier,
+                "supplier_product": sp,
+                "quantity": line.quantity,
+                "is_free_shipping": False,
+            })
+
+        # Extract customer shipping method choices from form data.
+        supplier_cod_choices = {}
+        for line in lines:
+            sp = line.supplier_product
+            supplier = sp.supplier if sp else None
+            if supplier is not None:
+                choice = data.get(f"shipping_method_{supplier.pk}")
+                if choice == "cod":
+                    if not supplier.shipping_is_cod:
+                        raise CheckoutError(
+                            "پس‌کرایه برای تأمین‌کنندهٔ این کالا فعال نیست."
+                        )
+                    supplier_cod_choices[supplier.pk] = True
+                elif choice in ("online", "", None):
+                    supplier_cod_choices[supplier.pk] = False
+                else:
+                    raise CheckoutError("روش ارسال انتخاب‌شده نامعتبر است.")
+
+        allocations = calculate_shipping_allocations(alloc_lines, supplier_cod_choices)
+
+        # Build allocation map: id(line) -> shipping_share
+        by_supplier = {}
+        for line in lines:
+            sp = line.supplier_product
+            supplier = sp.supplier if sp else None
+            sid = supplier.pk if supplier else None
+            by_supplier.setdefault(sid, []).append(line)
+
+        allocation_map = {}
+        for alloc in allocations:
+            sid = alloc["supplier_id"]
+            supplier_lines = by_supplier.get(sid, [])
+            shares = alloc["allocations"]
+            for idx, line in enumerate(supplier_lines):
+                if idx < len(shares):
+                    allocation_map[id(line)] = shares[idx]
+                else:
+                    allocation_map[id(line)] = Decimal("0")
+
+        # Calculate shipping totals.
+        shipping_online_total = Decimal("0")
+        shipping_cod_total = Decimal("0")
+        for alloc in allocations:
+            cost = alloc["shipping_cost"]
+            if cost is None:
+                raise CheckoutError(UNDEFINED_SHIPPING_MESSAGE)
+            cod = alloc["is_cod"]
+            if cod:
+                shipping_cod_total += cost
+            else:
+                shipping_online_total += cost
+
+        shipping_total = shipping_online_total + shipping_cod_total
+        order_total = total + shipping_total
+        online_payable = total + shipping_online_total
+        cod_due = shipping_cod_total
 
         order = Order.objects.create(
             number=placeholder_number(),
@@ -119,14 +155,43 @@ def place_order(request, user, data):
             note=data.get("note", ""),
             items_total=total,
             total_price=total,
+            discount_total=Decimal("0"),
+            items_net_total=total,
+            shipping_online_total=shipping_online_total,
+            shipping_cod_total=shipping_cod_total,
+            shipping_total=shipping_total,
+            order_total=order_total,
+            online_payable=online_payable,
+            cod_due=cod_due,
         )
-        # The final number embeds the primary key, so it is written immediately
-        # after the insert — still inside this transaction, before any reader
-        # outside it could ever see the placeholder.
         order.number = build_order_number(order)
         order.save(update_fields=["number"])
 
-        OrderItem.objects.bulk_create(_build_items(order, lines))
+        OrderItem.objects.bulk_create(_build_items(order, lines, allocation_map))
+
+        # Create one Shipment per (order, supplier).
+        for alloc in allocations:
+            sid = alloc["supplier_id"]
+            supplier = None
+            for line in lines:
+                sp = line.supplier_product
+                s = sp.supplier if sp else None
+                if s is not None and s.pk == sid:
+                    supplier = s
+                    break
+            supplier_name = supplier.name if supplier else ""
+            # Determine is_cod for this shipment from allocations.
+            alloc_is_cod = False
+            for alloc in allocations:
+                if alloc["supplier_id"] == sid:
+                    alloc_is_cod = alloc["is_cod"]
+                    break
+            Shipment.objects.create(
+                order=order,
+                supplier=supplier,
+                supplier_name=supplier_name,
+                is_cod=alloc_is_cod,
+            )
 
         clear_cart(request)
 
