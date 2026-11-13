@@ -261,10 +261,16 @@ class OrderNumberingTest(TestCase):
 
     def test_number_embeds_the_local_date_and_pk(self):
         order = make_order(make_user())
-        expected = build_order_number(order, date=date(2026, 9, 16))
-        self.assertEqual(expected, "ORD-20260916-00001")
+
+        expected = f"ORD-20260916-{order.pk:05d}"
         self.assertEqual(
-            build_order_number(order, date=date(2026, 9, 17)), "ORD-20260917-00001"
+            build_order_number(order, date=date(2026, 9, 16)),
+            expected,
+        )
+
+        self.assertEqual(
+            build_order_number(order, date=date(2026, 9, 17)),
+            f"ORD-20260917-{order.pk:05d}",
         )
 
     def test_number_is_persisted_and_unique(self):

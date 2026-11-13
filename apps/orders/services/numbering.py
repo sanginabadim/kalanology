@@ -26,7 +26,7 @@ ORDER_NUMBER_PLACEHOLDER_PREFIX = "TMP"
 
 def placeholder_number():
     """Return a temporary, unique value used for the very first ``INSERT``."""
-    return f"{ORDER_NUMBER_PLACEHOLDER_PREFIX}-{uuid.uuid4().hex}"
+    return f"{ORDER_NUMBER_PLACEHOLDER_PREFIX}-{uuid.uuid4().hex[:28]}"
 
 
 def build_order_number(order, *, date=None):
