@@ -367,6 +367,8 @@ class GuestCartTest(CartTestCase):
 
     def test_empty_cart_page_shows_the_empty_state(self):
         response = self.detail()
+        print("CHECKOUT REDIRECT:", response.status_code, response.get("Location"))
+        print("CHECKOUT MESSAGES:", list(response.wsgi_request._messages))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "سبد خرید شما خالی است")
         self.assertContains(response, reverse("catalog:product_list"))
@@ -965,6 +967,8 @@ class CartUiTest(CartTestCase):
         )
         self.assertIsNone(self.client.session.get(CART_SESSION_KEY))
         response = self.client.get(reverse("orders:checkout"))
+        print("CHECKOUT REDIRECT:", response.status_code, response.get("Location"))
+        print("CHECKOUT MESSAGES:", list(response.wsgi_request._messages))
         self.assertEqual(response.status_code, 200)
 
 

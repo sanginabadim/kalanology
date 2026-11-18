@@ -119,6 +119,14 @@ class Order(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="به‌روزرسانی شده")
+    # Optimistic concurrency token. Incremented atomically on every Order
+    # column mutation (Admin status change, StartPayment, Verify). Never
+    # incremented when no Order column changes.
+    version = models.PositiveIntegerField(
+        default=1,
+        verbose_name="نسخه",
+        help_text="Optimistic concurrency version. Incremented on every Order column mutation.",
+    )
 
     class Meta:
         ordering = ["-created_at", "-pk"]
@@ -140,6 +148,91 @@ class Order(models.Model):
 
     def __str__(self):
         return f"سفارش {self.number}"
+
+
+class PaymentStatus(models.TextChoices):
+    """Lifecycle of a payment attempt."""
+
+    STARTED = "started", "شروع شده"
+    VERIFYING = "verifying", "در حال تایید"
+    VERIFIED = "verified", "تایید شده"
+    FAILED = "failed", "ناموفق"
+    AMBIGUOUS = "ambiguous", "مشابه"
+
+
+class PaymentAttempt(models.Model):
+    """One attempt to pay an order through ZarinPal.
+
+    ``amount``, ``currency``, ``order`` and ``user`` are immutable after
+    creation. ``authority`` may be assigned exactly once, under a conditional
+    guard requiring STARTED and authority IS NULL.
+    """
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="payment_attempts",
+        verbose_name="سفارش",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="payment_attempts",
+        verbose_name="کاربر",
+    )
+    authority = models.CharField(
+        max_length=64,
+        null=True,
+        blank=True,
+        unique=True,
+        verbose_name="اتوریتِ زرین‌پال",
+    )
+    amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=0,
+        verbose_name="مبلغ",
+    )
+    currency = models.CharField(
+        max_length=3,
+        default="IRT",
+        verbose_name="واحد پولی",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=PaymentStatus.choices,
+        default=PaymentStatus.STARTED,
+        verbose_name="وضعیت",
+    )
+    ref_id = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        verbose_name="شماره مرجع",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="ایجاد شده")
+    verified_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="تایید شده در",
+    )
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        verbose_name = "دفعهٔ پرداخت"
+        verbose_name_plural = "دفعات پرداخت"
+        constraints = [
+            # At most one unresolved attempt per Order (STARTED / VERIFYING /
+            # AMBIGUOUS). ``authority`` IS NULL rows are excluded so multiple
+            # STARTED rows without an authority are permitted.
+            models.UniqueConstraint(
+                fields=["order"],
+                condition=Q(status__in=[PaymentStatus.STARTED, PaymentStatus.VERIFYING, PaymentStatus.AMBIGUOUS]),
+                name="payment_attempt_unique_unresolved_per_order",
+            ),
+        ]
+
+    def __str__(self):
+        return f"دفعهٔ پرداخت {self.pk} برای سفارش {self.order.number}"
 
 
 class OrderItem(models.Model):

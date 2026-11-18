@@ -66,7 +66,7 @@ class MockSMSService(SMSService):
             raise RuntimeError(
                 "MockSMSService must never be used outside development."
             )
-        logger.info("[MOCK SMS] کد تأیید برای %s ارسال شد", phone)
+        logger.info("[MOCK SMS] کد تأیید برای %s ارسال شد: %s", phone, code)
         return None
 
 

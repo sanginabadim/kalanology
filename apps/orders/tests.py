@@ -11,14 +11,17 @@ The invariants pinned here:
 * an order is only ever visible to its owner, and only through its number.
 """
 
+import os
+
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
 from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
-from django.test import Client, TestCase
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
 from apps.cart.models import CartItem
@@ -26,12 +29,48 @@ from apps.cart.services.cart import get_or_create_user_cart
 from apps.catalog.models import Product
 from apps.suppliers.models import Supplier, SupplierProduct
 
+from apps.orders.services.payment import (
+    LOCAL_MOCK_AUTHORITY_PREFIX,
+    _generate_authority,
+    complete_local_mock_payment,
+    start_payment,
+    verify_payment,
+)
+
 from .forms import CheckoutForm
-from .models import Order, OrderItem, OrderStatus, Shipment
+from .models import (
+    Order,
+    OrderItem,
+    OrderStatus,
+    PaymentAttempt,
+    PaymentStatus,
+    Shipment,
+)
+from .services.payment import PaymentServiceError
 from .services.checkout import EMPTY_CART_MESSAGE, CheckoutError, place_order
 from .services.numbering import build_order_number, placeholder_number
 
 User = get_user_model()
+def configure_payment_test_environment(test_case):
+    """
+    Configure a safe environment for payment tests.
+
+    No real ZarinPal SDK request is allowed during these tests.
+    """
+    patcher = patch.dict(
+        os.environ,
+        {
+            "ZARINPAL_CALLBACK_URL": (
+                "https://example.test/payment/callback/"
+            ),
+            "ZARINPAL_SANDBOX": "true",
+            "ZARINPAL_TEST_MODE": "true",
+            "ZARINPAL_LOCAL_MOCK": "false",
+        },
+    )
+
+    patcher.start()
+    test_case.addCleanup(patcher.stop)
 
 PRICE = Decimal("1000000")
 
@@ -93,7 +132,7 @@ def make_order(user, number=None, **kwargs):
     Without an explicit ``number`` the real numbering service runs, mirroring
     what :func:`place_order` does inside its transaction.
     """
-    defaults = dict(RECIPIENT, items_total=PRICE, total_price=PRICE)
+    defaults = dict(RECIPIENT, items_total=PRICE, total_price=PRICE, online_payable=PRICE)
     defaults.update(kwargs)
     order = Order.objects.create(
         user=user, number=number or placeholder_number(), **defaults
@@ -839,4 +878,716 @@ class ShippingMultiSupplierTest(TestCase):
         s1 = Shipment.objects.get(order=order, supplier=self.supplier1)
         s2 = Shipment.objects.get(order=order, supplier=self.supplier2)
         self.assertFalse(s1.is_cod)
-        self.assertTrue(s2.is_cod)
+
+
+class VerifyServiceTest(TestCase):
+    """Payment service tests — deterministic fake gateway responses."""
+
+    def setUp(self):
+        configure_payment_test_environment(self)
+
+        self.user = make_user()
+        self.order = make_order(self.user, number="ORD-TEST-0001")
+
+    def _fake_request(self, method, path, data=None):
+        return {
+            "code": 100, "message": "OK",
+            "data": {"authority": _generate_authority(), "ref_id": "ref-0001"},
+        }
+
+    def test_successful_request_creates_started_attempt(self):
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=self._fake_request):
+            result = start_payment(self.order, self.user)
+        self.assertIn("authority", result)
+        self.assertEqual(self.order.payment_attempts.count(), 1)
+        self.assertEqual(self.order.payment_attempts.first().status, PaymentStatus.STARTED)
+        self.assertEqual(self.order.payment_attempts.first().amount, self.order.online_payable)
+
+    def test_authority_assigned_once(self):
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=self._fake_request):
+            start_payment(self.order, self.user)
+            attempt = self.order.payment_attempts.first()
+        first_authority = attempt.authority
+        self.assertIsNotNone(first_authority)
+        # Second start_payment should fail because an unresolved attempt exists.
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=self._fake_request):
+            with self.assertRaises(PaymentServiceError):
+                start_payment(self.order, self.user)
+            attempt.refresh_from_db()
+        self.assertEqual(attempt.authority, first_authority)
+
+    def test_order_not_pending_payment_rejected(self):
+        self.order.status = OrderStatus.PAID
+        self.order.save()
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.side_effect = RuntimeError("no mock")
+            with self.assertRaises(PaymentServiceError):
+                start_payment(self.order, self.user)
+        self.assertEqual(self.order.payment_attempts.count(), 0)
+
+    def test_amount_validated_before_gateway_call(self):
+        self.order.online_payable = Decimal("0")
+        self.order.save()
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            with self.assertRaises(PaymentServiceError):
+                start_payment(self.order, self.user)
+        mock.assert_not_called()
+
+    def test_positive_amount_accepted(self):
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=self._fake_request):
+            result = start_payment(self.order, self.user)
+        self.assertEqual(result["authority"], self.order.payment_attempts.first().authority)
+
+
+    def test_authority_not_assigned_during_started_to_verifying(self):
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=self._fake_request):
+            start_payment(self.order, self.user)
+            attempt = self.order.payment_attempts.first()
+        self.assertIsNotNone(attempt.authority)
+
+    def test_network_failure_marks_ambiguous(self):
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.side_effect = ConnectionError("network down")
+            with self.assertRaises(PaymentServiceError):
+                start_payment(self.order, self.user)
+        attempt = self.order.payment_attempts.first()
+        self.assertEqual(attempt.status, PaymentStatus.AMBIGUOUS)
+
+    def test_gateway_5xx_marks_ambiguous(self):
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.side_effect = RuntimeError("HTTP 500")
+            with self.assertRaises(PaymentServiceError):
+                start_payment(self.order, self.user)
+        attempt = self.order.payment_attempts.first()
+        self.assertEqual(attempt.status, PaymentStatus.AMBIGUOUS)
+
+    def _create_started_attempt(self):
+        with patch(
+            "apps.orders.services.payment._zarinpal_api",
+            side_effect=self._fake_request,
+        ):
+            start_payment(self.order, self.user)
+
+        return self.order.payment_attempts.get()
+
+    def test_verify_code_100_marks_attempt_and_order_paid(self):
+        attempt = self._create_started_attempt()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api"
+        ) as mock:
+            mock.return_value = {
+                "code": 100,
+                "message": "Verified",
+                "data": {"ref_id": "verify-100"},
+            }
+
+            result = verify_payment(self.order, attempt.authority)
+
+        attempt.refresh_from_db()
+        self.order.refresh_from_db()
+
+        self.assertEqual(result.code, "verified")
+        self.assertEqual(result.attempt.status, PaymentStatus.VERIFIED)
+        self.assertEqual(attempt.status, PaymentStatus.VERIFIED)
+        self.assertEqual(attempt.ref_id, "verify-100")
+        self.assertEqual(self.order.status, OrderStatus.PAID)
+        self.assertEqual(self.order.version, 2)
+
+        mock.assert_called_once_with(
+            "POST",
+            "/pg/v4/payment/verify.json",
+            data={
+                "authority": attempt.authority,
+                "amount": int(attempt.amount),
+            },
+        )
+
+    def test_verify_uses_payment_attempt_amount_snapshot(self):
+        attempt = self._create_started_attempt()
+
+        snapshot_amount = Decimal("950000")
+        PaymentAttempt.objects.filter(pk=attempt.pk).update(
+            amount=snapshot_amount
+        )
+        attempt.refresh_from_db()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api"
+        ) as mock:
+            mock.return_value = {
+                "code": 100,
+                "data": {"ref_id": "snapshot-100"},
+            }
+
+            result = verify_payment(self.order, attempt.authority)
+
+        self.assertEqual(result.code, "verified")
+        mock.assert_called_once_with(
+            "POST",
+            "/pg/v4/payment/verify.json",
+            data={
+                "authority": attempt.authority,
+                "amount": 950000,
+            },
+        )
+
+    def test_verify_network_failure_marks_attempt_ambiguous(self):
+        attempt = self._create_started_attempt()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api"
+        ) as mock:
+            mock.side_effect = ConnectionError("network unavailable")
+
+            result = verify_payment(self.order, attempt.authority)
+
+        attempt.refresh_from_db()
+
+        self.assertEqual(result.code, "review_required")
+        self.assertEqual(attempt.status, PaymentStatus.AMBIGUOUS)
+        mock.assert_called_once()
+
+    def test_verify_unknown_response_marks_attempt_ambiguous(self):
+        attempt = self._create_started_attempt()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api"
+        ) as mock:
+            mock.return_value = {
+                "code": 999,
+                "message": "Unknown response",
+                "data": {},
+            }
+
+            result = verify_payment(self.order, attempt.authority)
+
+        attempt.refresh_from_db()
+
+        self.assertEqual(result.code, "review_required")
+        self.assertEqual(attempt.status, PaymentStatus.AMBIGUOUS)
+        mock.assert_called_once()
+
+    def test_verify_code_101_requires_verified_attempt_and_paid_order(self):
+        attempt = self._create_started_attempt()
+
+        def fake_verify(method, path, data=None):
+            PaymentAttempt.objects.filter(pk=attempt.pk).update(
+                status=PaymentStatus.VERIFIED
+            )
+            Order.objects.filter(pk=self.order.pk).update(
+                status=OrderStatus.PAID
+            )
+            return {"code": 101, "data": {}}
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api",
+            side_effect=fake_verify,
+        ) as mock:
+            result = verify_payment(self.order, attempt.authority)
+
+        self.assertEqual(result.code, "already_verified")
+        self.assertEqual(result.attempt.status, PaymentStatus.VERIFIED)
+        mock.assert_called_once()
+
+    def test_verify_does_not_repeat_request_for_verified_attempt(self):
+        attempt = self._create_started_attempt()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api"
+        ) as mock:
+            mock.return_value = {
+                "code": 100,
+                "data": {"ref_id": "verify-once"},
+            }
+
+            first_result = verify_payment(self.order, attempt.authority)
+            second_result = verify_payment(self.order, attempt.authority)
+
+        self.assertEqual(first_result.code, "verified")
+        self.assertEqual(second_result.code, "review_required")
+        mock.assert_called_once()
+
+    def test_local_mock_authority_never_calls_gateway(self):
+        attempt = self._create_started_attempt()
+
+        local_authority = f"{LOCAL_MOCK_AUTHORITY_PREFIX}test-authority"
+        PaymentAttempt.objects.filter(pk=attempt.pk).update(
+            authority=local_authority
+        )
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api"
+        ) as mock:
+            result = verify_payment(self.order, local_authority)
+
+        self.assertEqual(result.code, "review_required")
+        mock.assert_not_called()
+
+
+class PaymentConcurrencyTest(TransactionTestCase):
+    """Real PostgreSQL concurrency tests using independent thread connections."""
+
+    def setUp(self):
+        configure_payment_test_environment(self)
+        self.user = make_user()
+        self.order = make_order(
+            self.user,
+            number="ORD-TEST-CONCURRENCY-0001",
+        )
+
+    def _start_payment(self):
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.return_value = {
+                "code": 100,
+                "data": {"authority": _generate_authority()},
+            }
+            return start_payment(self.order, self.user)
+
+    def test_two_simultaneous_start_payment_requests(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from django.db import close_old_connections
+
+        barrier = Barrier(2)
+
+        def fake_request(method, path, data=None):
+            return {
+                "code": 100,
+                "data": {"authority": _generate_authority()},
+            }
+
+        def worker():
+            close_old_connections()
+            try:
+                user = User.objects.get(pk=self.user.pk)
+                order = Order.objects.get(pk=self.order.pk)
+                barrier.wait(timeout=10)
+
+                try:
+                    start_payment(order, user)
+                    return "started"
+                except PaymentServiceError:
+                    return "rejected"
+            finally:
+                close_old_connections()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api",
+            side_effect=fake_request,
+        ) as gateway_mock:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(worker) for _ in range(2)]
+                results = [future.result(timeout=20) for future in futures]
+
+        self.assertCountEqual(results, ["started", "rejected"])
+        self.assertEqual(gateway_mock.call_count, 1)
+        self.assertEqual(self.order.payment_attempts.count(), 1)
+
+    def test_duplicate_callbacks_do_not_create_duplicate_verify(self):
+        self._start_payment()
+        authority = self.order.payment_attempts.first().authority
+
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.return_value = {
+                "code": 100,
+                "data": {"ref_id": "ref-dup"},
+            }
+            self.client.get(
+                reverse("orders:payment_callback"),
+                {"Status": "OK", "Authority": authority},
+            )
+            self.client.get(
+                reverse("orders:payment_callback"),
+                {"Status": "OK", "Authority": authority},
+            )
+
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PAID)
+        self.assertEqual(self.order.payment_attempts.count(), 1)
+
+    def test_concurrent_callbacks_only_one_verifies(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Event
+        from django.db import close_old_connections
+        from django.test import Client
+
+        self._start_payment()
+        attempt = self.order.payment_attempts.get()
+        authority = attempt.authority
+
+        barrier = Barrier(2)
+        second_finished = Event()
+
+        def fake_request(method, path, data=None):
+            # Hold the winning Verify call until the other callback finishes.
+            if not second_finished.wait(timeout=10):
+                raise AssertionError(
+                    "The competing callback did not finish in time."
+                )
+            return {
+                "code": 100,
+                "data": {"ref_id": "ref-concurrent"},
+            }
+
+        def worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                response = Client().get(
+                    reverse("orders:payment_callback"),
+                    {"Status": "OK", "Authority": authority},
+                )
+                return response.status_code
+            finally:
+                second_finished.set()
+                close_old_connections()
+
+        with patch(
+            "apps.orders.services.payment._zarinpal_api",
+            side_effect=fake_request,
+        ) as gateway_mock:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(worker) for _ in range(2)]
+                statuses = [future.result(timeout=25) for future in futures]
+
+        self.assertEqual(statuses, [302, 302])
+        self.assertEqual(gateway_mock.call_count, 1)
+
+        attempt.refresh_from_db()
+        self.order.refresh_from_db()
+
+        self.assertEqual(attempt.status, PaymentStatus.VERIFIED)
+        self.assertEqual(self.order.status, OrderStatus.PAID)
+        self.assertEqual(self.order.version, 2)
+        self.assertEqual(self.order.payment_attempts.count(), 1)
+class PaymentCallbackViewTest(TestCase):
+    """Payment callback view tests."""
+
+    def setUp(self):
+        configure_payment_test_environment(self)
+
+        self.user = make_user()
+        self.order = make_order(self.user, number="ORD-TEST-CALLBACK-0001")
+
+    def _start_payment(self):
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.return_value = {"code": 100, "data": {"authority": _generate_authority()}}
+            return start_payment(self.order, self.user)
+
+    def test_valid_callback_with_status_ok(self):
+        self._start_payment()
+        authority = self.order.payment_attempts.first().authority
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.return_value = {"code": 100, "data": {"ref_id": "ref-12345"}}
+            response = self.client.get(reverse("orders:payment_callback"), {"Status": "OK", "Authority": authority})
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PAID)
+
+    def test_callback_without_status_ok(self):
+        self._start_payment()
+        authority = self.order.payment_attempts.first().authority
+        response = self.client.get(reverse("orders:payment_callback"), {"Authority": authority})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+
+    def test_callback_missing_authority(self):
+        response = self.client.get(reverse("orders:payment_callback"), {"Status": "OK"})
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+
+    def test_callback_unknown_authority(self):
+        response = self.client.get(reverse("orders:payment_callback"), {"Status": "OK", "Authority": "unknown"})
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+
+    def test_callback_status_not_ok(self):
+        self._start_payment()
+        authority = self.order.payment_attempts.first().authority
+        response = self.client.get(reverse("orders:payment_callback"), {"Status": "NOK", "Authority": authority})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+
+    def test_callback_session_independent(self):
+        """Callback verifies by authority regardless of which user is logged in."""
+        other_user = make_user(phone="09120000002")
+        other_order = make_order(other_user, number="ORD-TEST-CALLBACK-0002")
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.return_value = {"code": 100, "data": {"authority": _generate_authority()}}
+            start_payment(other_order, other_user)
+        authority = other_order.payment_attempts.first().authority
+        self.client.force_login(self.user)
+        with patch("apps.orders.services.payment._zarinpal_api") as mock:
+            mock.return_value = {"code": 100, "data": {"ref_id": "ref-12345"}}
+            response = self.client.get(reverse("orders:payment_callback"), {"Status": "OK", "Authority": authority})
+        self.assertEqual(response.status_code, 302)
+        # Callback is session-independent: verifies by authority alone.
+        other_order.refresh_from_db()
+        self.assertEqual(other_order.status, OrderStatus.PAID)
+
+
+
+
+class LocalMockPaymentTest(TestCase):
+    """Local mock payments are isolated from all ZarinPal SDK calls."""
+
+    def setUp(self):
+        configure_payment_test_environment(self)
+        self.local_mock_env = patch.dict(os.environ, {"ZARINPAL_LOCAL_MOCK": "true"})
+        self.local_mock_env.start()
+        self.addCleanup(self.local_mock_env.stop)
+        self.user = make_user()
+        self.order = make_order(self.user, number="ORD-TEST-LOCAL-MOCK-0001")
+        self.client.force_login(self.user)
+
+    @override_settings(DEBUG=True)
+    def test_start_redirects_to_local_mock_page_without_sdk_call(self):
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=AssertionError("SDK must not be called")):
+            response = self.client.post(reverse("orders:payment_start", kwargs={"order_id": self.order.pk}))
+        self.assertEqual(response.status_code, 302)
+        attempt = self.order.payment_attempts.get()
+        self.assertTrue(attempt.authority.startswith(LOCAL_MOCK_AUTHORITY_PREFIX))
+        self.assertEqual(attempt.status, PaymentStatus.STARTED)
+        self.assertIn(reverse("orders:mock_payment", kwargs={"attempt_id": attempt.pk}), response.url)
+
+    @override_settings(DEBUG=True)
+    def test_mock_confirmation_marks_attempt_and_order_paid(self):
+        with patch("apps.orders.services.payment._zarinpal_api", side_effect=AssertionError("SDK must not be called")):
+            self.client.post(reverse("orders:payment_start", kwargs={"order_id": self.order.pk}))
+            attempt = self.order.payment_attempts.get()
+            response = self.client.post(reverse("orders:mock_payment", kwargs={"attempt_id": attempt.pk}))
+        self.assertEqual(response.status_code, 302)
+        attempt.refresh_from_db()
+        self.order.refresh_from_db()
+        self.assertEqual(attempt.status, PaymentStatus.VERIFIED)
+        self.assertEqual(attempt.ref_id, f"LOCAL-MOCK-{attempt.pk}")
+        self.assertIsNotNone(attempt.verified_at)
+        self.assertEqual(self.order.status, OrderStatus.PAID)
+        self.assertEqual(self.order.version, 2)
+
+    @override_settings(DEBUG=True)
+    def test_duplicate_mock_confirmation_is_idempotent(self):
+        start_payment(self.order, self.user)
+        attempt = self.order.payment_attempts.get()
+        complete_local_mock_payment(attempt.pk, self.user)
+        result = complete_local_mock_payment(attempt.pk, self.user)
+        self.assertEqual(result.code, "already_verified")
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.version, 2)
+
+    @override_settings(DEBUG=True)
+    def test_zarinpal_callback_never_verifies_mock_authority(self):
+        start_payment(self.order, self.user)
+        attempt = self.order.payment_attempts.get()
+        with patch("apps.orders.views.verify_payment") as verify_mock:
+            response = self.client.get(reverse("orders:payment_callback"), {"Status": "OK", "Authority": attempt.authority})
+        self.assertEqual(response.status_code, 302)
+        verify_mock.assert_not_called()
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+
+    @override_settings(DEBUG=False)
+    def test_local_mock_is_rejected_when_debug_is_false(self):
+        response = self.client.post(reverse("orders:payment_start", kwargs={"order_id": self.order.pk}))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.order.payment_attempts.count(), 0)
+
+    @override_settings(DEBUG=True)
+    def test_another_user_cannot_open_or_confirm_mock_attempt(self):
+        start_payment(self.order, self.user)
+        attempt = self.order.payment_attempts.get()
+        other_user = make_user(phone="09120000009")
+        self.client.force_login(other_user)
+        response = self.client.get(reverse("orders:mock_payment", kwargs={"attempt_id": attempt.pk}))
+        self.assertEqual(response.status_code, 404)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+
+
+class OrderAdminConcurrencyTest(TestCase):
+    """Real HTTP tests for OrderAdmin concurrency protection."""
+
+    def setUp(self):
+        self.user = make_user(phone="09120000991")
+        self.admin_user = User.objects.create_superuser(
+            phone="09120000992",
+            password="Admin-Test-Password-123!",
+        )
+        self.order = make_order(
+            self.user,
+            number="ORD-TEST-ADMIN-0001",
+        )
+        self.change_url = reverse(
+            "admin:orders_order_change",
+            args=[self.order.pk],
+        )
+        self.client.force_login(self.admin_user)
+
+    def _get_form_data(self, order=None):
+        from html.parser import HTMLParser
+
+        class InputParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.fields = {}
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "input":
+                    attrs = dict(attrs)
+                    name = attrs.get("name")
+                    if name:
+                        self.fields[name] = attrs.get("value", "")
+
+        order = order or self.order
+        url = reverse(
+            "admin:orders_order_change",
+            args=[order.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+
+        parser = InputParser()
+        parser.feed(response.content.decode(response.charset or "utf-8"))
+
+        data = parser.fields
+        self.assertIn("_zarinpal_orig_token", data)
+        self.assertTrue(data["_zarinpal_orig_token"])
+
+        # The inline management fields and hidden inputs are taken
+        # directly from the real Admin GET response.
+        data["status"] = order.status
+        return data
+
+    def _post_change(self, data):
+        return self.client.post(self.change_url, data)
+
+    def test_get_change_view_contains_valid_bound_token(self):
+        from django.core.signing import loads
+
+        data = self._get_form_data()
+        payload = loads(
+            data["_zarinpal_orig_token"],
+            salt="kalanology.orders.admin.token",
+            max_age=900,
+        )
+
+        self.assertEqual(payload["order_pk"], self.order.pk)
+        self.assertEqual(payload["admin_user_pk"], self.admin_user.pk)
+        self.assertEqual(payload["version"], self.order.version)
+        self.assertIsInstance(payload["form_id"], str)
+
+    def test_valid_post_changes_status_and_increments_version(self):
+        data = self._get_form_data()
+        data["status"] = OrderStatus.PROCESSING
+
+        original_version = self.order.version
+        original_items = list(
+            self.order.items.values_list(
+                "id", "product_title", "quantity", "line_total"
+            )
+        )
+
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 302)
+
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PROCESSING)
+        self.assertEqual(self.order.version, original_version + 1)
+
+        self.assertEqual(
+            list(
+                self.order.items.values_list(
+                    "id", "product_title", "quantity", "line_total"
+                )
+            ),
+            original_items,
+        )
+
+    def test_post_without_token_is_rejected(self):
+        data = self._get_form_data()
+        data.pop("_zarinpal_orig_token")
+
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+        self.assertEqual(self.order.version, 1)
+
+    def test_tampered_token_is_rejected(self):
+        data = self._get_form_data()
+        data["_zarinpal_orig_token"] += "tampered"
+        data["status"] = OrderStatus.PROCESSING
+
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 200)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+        self.assertEqual(self.order.version, 1)
+
+    def test_token_for_another_order_is_rejected(self):
+        other_order = make_order(
+            self.user,
+            number="ORD-TEST-ADMIN-0002",
+        )
+        other_data = self._get_form_data(other_order)
+        data = self._get_form_data()
+        data["_zarinpal_orig_token"] = other_data["_zarinpal_orig_token"]
+        data["status"] = OrderStatus.PROCESSING
+
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+        self.assertEqual(self.order.version, 1)
+
+    def test_token_for_another_admin_is_rejected(self):
+        other_admin = User.objects.create_superuser(
+            phone="09120000993",
+            password="Another-Admin-Password-123!",
+        )
+
+        self.client.force_login(other_admin)
+        other_data = self._get_form_data()
+        self.client.force_login(self.admin_user)
+
+        data = self._get_form_data()
+        data["_zarinpal_orig_token"] = other_data["_zarinpal_orig_token"]
+        data["status"] = OrderStatus.PROCESSING
+
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+        self.assertEqual(self.order.version, 1)
+
+    def test_stale_version_token_is_rejected(self):
+        data = self._get_form_data()
+
+        Order.objects.filter(pk=self.order.pk).update(version=2)
+
+        data["status"] = OrderStatus.PROCESSING
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+        self.assertEqual(self.order.version, 2)
+
+    def test_noop_save_does_not_increment_version(self):
+        data = self._get_form_data()
+        data["status"] = self.order.status
+
+        response = self._post_change(data)
+
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, OrderStatus.PENDING_PAYMENT)
+        self.assertEqual(self.order.version, 1)

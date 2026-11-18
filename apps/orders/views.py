@@ -9,15 +9,28 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
 from django.db.models import Prefetch
+from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_http_methods, require_POST
 
 from apps.cart.services.cart import cart_summary, get_cart_lines
 from apps.core.seo import NOINDEX_ROBOTS
 
-from .forms import CheckoutForm
-from .models import Order, OrderItem
-from .services.checkout import EMPTY_CART_MESSAGE, CheckoutError, place_order
+from .models import Order, OrderItem, PaymentAttempt
+from .services.payment import (
+    ConfigurationError,
+    LOCAL_MOCK_AUTHORITY_PREFIX,
+    PaymentServiceError,
+    VerifyResult,
+    complete_local_mock_payment,
+    is_local_mock_enabled,
+    start_payment,
+    verify_payment,
+)
 from .services.pricing import calculate_shipping_allocations, resolve_shipping_cost
+
+from .forms import CheckoutForm
+from .services.checkout import CheckoutError, EMPTY_CART_MESSAGE, place_order
 
 #: Same page size as the catalog.
 ORDERS_PAGE_SIZE = 12
@@ -192,4 +205,96 @@ def order_detail(request, number):
         request,
         "orders/order_detail.html",
         {"order": order, "seo_robots": NOINDEX_ROBOTS},
+    )
+
+
+@require_POST
+@login_required
+def payment_start(request, order_id: int):
+    """Start a ZarinPal payment for an order.
+
+    Looks the order up by primary key (admin-facing, staff-only in practice)
+    and delegates to ``start_payment``.
+    """
+    order = get_object_or_404(Order, pk=order_id, user=request.user)
+
+    try:
+        result = start_payment(order, request.user)
+    except (PaymentServiceError, ConfigurationError) as exc:
+        messages.error(request, str(exc))
+        return redirect("orders:detail", number=order.number)
+
+    if result.get("mock"):
+        messages.info(request, "حالت پرداخت آزمایشی محلی فعال است؛ هیچ تراکنش واقعی انجام نمی‌شود.")
+    else:
+        messages.success(request, "به درگاه پرداخت منتقل شدید.")
+    return redirect(result["gateway_url"])
+
+
+def payment_callback(request):
+    """ZarinPal callback URL.
+
+    Session-independent: verifies the payment using the authority from the
+    query string.  On Status=OK calls ``verify_payment``; on NOK or missing
+    data returns an error without marking anything paid.
+    """
+    status = request.GET.get("Status")
+    authority = request.GET.get("Authority")
+
+    if status != "OK" or not authority:
+        messages.error(request, "پرداخت توسط کاربر لغو شد یا داده ناقص است.")
+        return redirect("orders:order_list")
+
+    try:
+        attempt = PaymentAttempt.objects.get(authority=authority)
+    except PaymentAttempt.DoesNotExist:
+        messages.error(request, "دفعهٔ پرداخت یافت نشد.")
+        return redirect("orders:order_list")
+
+    order = attempt.order
+
+    if authority.startswith(LOCAL_MOCK_AUTHORITY_PREFIX):
+        messages.error(request, "پرداخت آزمایشی محلی از مسیر بازگشت زرین‌پال قابل تأیید نیست.")
+        return redirect("orders:detail", number=order.number)
+
+    result = verify_payment(order, authority)
+
+    if result.code == VerifyResult.VERIFIED:
+        messages.success(request, result.message)
+        return redirect("orders:detail", number=order.number)
+
+    if result.code == VerifyResult.ALREADY_VERIFIED:
+        messages.info(request, result.message)
+        return redirect("orders:detail", number=order.number)
+
+    messages.error(request, result.message)
+    return redirect("orders:detail", number=order.number)
+
+@require_http_methods(["GET", "POST"])
+@login_required
+def mock_payment(request, attempt_id: int):
+    """Display and confirm a local-only mock payment attempt."""
+    if not is_local_mock_enabled():
+        return HttpResponseBadRequest("Local mock payment is disabled.")
+
+    attempt = get_object_or_404(
+        PaymentAttempt.objects.select_related("order"),
+        pk=attempt_id,
+        user=request.user,
+        order__user=request.user,
+        authority__startswith=LOCAL_MOCK_AUTHORITY_PREFIX,
+    )
+
+    if request.method == "POST":
+        result = complete_local_mock_payment(attempt.pk, request.user)
+        if result.code in (VerifyResult.VERIFIED, VerifyResult.ALREADY_VERIFIED):
+            messages.success(request, result.message)
+        else:
+            messages.error(request, result.message)
+        return redirect("orders:detail", number=attempt.order.number)
+
+    return render(
+        request,
+        "orders/mock_payment.html",
+        {"attempt": attempt, "order": attempt.order, "seo_robots": NOINDEX_ROBOTS},
     )

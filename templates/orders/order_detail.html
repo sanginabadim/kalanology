@@ -64,13 +64,38 @@
         <div class="card mb-3">
             <div class="card-body">
                 <h2 class="h6 mb-3">مبالغ</h2>
-                <div class="d-flex justify-content-between mb-2">
+                <div class="d-flex justify-content-between align-items-center mb-2">
                     <span class="text-muted">جمع کالاها</span>
                     <span class="price">{{ order.items_total|money }}</span>
                 </div>
-                <div class="d-flex justify-content-between fw-bold">
+
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    {% if order.shipping_cod_total > 0 %}
+                    <div>
+                        <span class="text-muted">هزینه ارسال</span>
+                        <div class="small text-muted">به صورت پس کرایه درب منزل گرفته خواهد شد</div>
+                    </div>
+                    <span class="price">{{ order.shipping_online_total|money }}</span>
+                    {% else %}
+                    <span class="text-muted">هزینه ارسال</span>
+                    <span class="price">{{ order.shipping_total|money }}</span>
+                    {% endif %}
+                </div>
+
+                {% if order.discount_total %}
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <span class="text-muted">تخفیف</span>
+                    <span class="price">{{ order.discount_total|money }}</span>
+                </div>
+                {% endif %}
+
+                <div class="d-flex justify-content-between align-items-center fw-bold border-top pt-3 mt-3">
                     <span>مبلغ کل</span>
-                    <span class="price">{{ order.total_price|money }}</span>
+                    {% if order.shipping_cod_total > 0 %}
+                    <span class="price">{{ order.items_total|money }}</span>
+                    {% else %}
+                    <span class="price">{{ order.order_total|money }}</span>
+                    {% endif %}
                 </div>
             </div>
         </div>
@@ -102,6 +127,17 @@
         </div>
     </div>
 </div>
+
+{% if order.status == 'pending_payment' %}
+<form method="post"
+      action="{% url 'orders:payment_start' order.id %}"
+      class="mt-3">
+    {% csrf_token %}
+    <button type="submit" class="btn btn-primary w-100">
+        پرداخت آنلاین — {{ order.online_payable|money }}
+    </button>
+</form>
+{% endif %}
 
 <a class="btn btn-outline-secondary btn-sm mt-3" href="{% url 'catalog:product_list' %}">ادامه خرید</a>
 {% endblock %}

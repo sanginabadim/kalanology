@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% load formatting %}
+
+{% block title %}پرداخت آزمایشی محلی{% endblock %}
+
+{% block content %}
+<div class="container py-4" dir="rtl">
+    <div class="row justify-content-center">
+        <div class="col-12 col-md-8 col-lg-6">
+            <div class="alert alert-warning" role="alert">
+                <strong>حالت آزمایشی محلی</strong>
+                <p class="mb-0">این صفحه فقط برای آزمایش محلی است. هیچ پولی جابه‌جا نمی‌شود و هیچ درخواستی به زرین‌پال ارسال نخواهد شد.</p>
+            </div>
+
+            <div class="card shadow-sm">
+                <div class="card-body">
+                    <h1 class="h5 mb-3">تأیید پرداخت آزمایشی</h1>
+                    <dl class="row mb-4">
+                        <dt class="col-5">شماره سفارش</dt>
+                        <dd class="col-7">{{ order.number }}</dd>
+                        <dt class="col-5">مبلغ قابل پرداخت</dt>
+                        <dd class="col-7">{{ attempt.amount|money }}</dd>
+                        <dt class="col-5">وضعیت</dt>
+                        <dd class="col-7">{{ attempt.get_status_display }}</dd>
+                    </dl>
+
+                    {% if attempt.status == "started" and order.status == "pending_payment" %}
+                    <form method="post">
+                        {% csrf_token %}
+                        <button type="submit" class="btn btn-success w-100">شبیه‌سازی پرداخت موفق</button>
+                    </form>
+                    {% elif attempt.status == "verified" and order.status == "paid" %}
+                    <div class="alert alert-success mb-0">این پرداخت آزمایشی قبلاً تکمیل شده است.</div>
+                    {% else %}
+                    <div class="alert alert-secondary mb-0">این تلاش پرداخت در وضعیت قابل تکمیل نیست.</div>
+                    {% endif %}
+
+                    <a class="btn btn-link w-100 mt-2" href="{% url 'orders:detail' order.number %}">بازگشت به جزئیات سفارش</a>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -16,7 +16,7 @@ ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=["*"])
 # Production must configure a real provider class; MockSMSService refuses
 # to run outside DEBUG.
 # ---------------------------------------------------------------------------
-SMS_SERVICE_CLASS = "apps.accounts.services.sms.MockSMSService"
+SMS_SERVICE_CLASS = "apps.accounts.services.sms.KavenegarSMSService"
 
 
 # ---------------------------------------------------------------------------

@@ -67,7 +67,7 @@
                     {% for opt in shipping_options %}
                     <div class="mb-3" data-supplier-id="{{ opt.supplier_id }}" data-shipping-cost="{{ opt.shipping_cost }}" data-is-cod="{{ opt.is_cod|yesno:'true,false' }}">
                         <p class="mb-1 fw-bold small">{{ opt.supplier_name }}</p>
-                        <p class="mb-1 small text-muted">هزینهٔ ارسال: {{ opt.shipping_cost|money }}</p>
+                        <p class="mb-1 small text-muted supplier-shipping-cost">هزینهٔ ارسال: {{ opt.shipping_cost|money }}</p>
                         {% if opt.is_cod %}
                         <div class="form-check">
                             <input class="form-check-input shipping-method-radio" type="radio" name="shipping_method_{{ opt.supplier_id }}" id="online_{{ opt.supplier_id }}" value="online" checked>
@@ -89,14 +89,20 @@
                     {% endif %}
 
                     <hr class="my-3">
+
                     <div class="d-flex justify-content-between align-items-center">
                         <span>جمع کالاها</span>
-                        <span class="price text-nowrap">{{ summary.total_price|money }}</span>
+                        <span
+                            class="price text-nowrap"
+                            id="checkout-items-total"
+                            data-value="{{ summary.total_price|default:0 }}"
+                        >{{ summary.total_price|money }}</span>
                     </div>
                     <div class="d-flex justify-content-between align-items-center mt-1" id="row-shipping-online">
                         <span>هزینهٔ ارسال آنلاین</span>
                         <span class="price text-nowrap" id="shipping-online-total">0</span>
                     </div>
+
                     <div class="d-flex justify-content-between align-items-center mt-2 fw-bold">
                         <span>مبلغ قابل پرداخت آنلاین</span>
                         <span class="price h5 mb-0" id="online-payable-total">{{ summary.total_price|money }}</span>
@@ -113,7 +119,7 @@
                 <script>
                 (function() {
                     function updateSummary() {
-                        var itemsTotal = {{ summary.total_price|default:0 }};
+                        var itemsTotal = Number(document.getElementById('checkout-items-total').dataset.value);
                         var shippingOnline = 0;
                         var shippingCod = 0;
                         document.querySelectorAll('[data-supplier-id]').forEach(function(el) {
@@ -122,6 +128,11 @@
                             var supplierId = el.getAttribute('data-supplier-id');
                             var radio = document.querySelector('input[name="shipping_method_' + supplierId + '"]:checked');
                             var choice = radio ? radio.value : 'online';
+                            var shippingCostLabel = el.querySelector('.supplier-shipping-cost');
+                            if (shippingCostLabel) {
+                                shippingCostLabel.style.display = (choice === 'cod' && isCod) ? 'none' : '';
+                            }
+
                             if (choice === 'cod' && isCod) {
                                 shippingCod += cost;
                             } else {
@@ -131,11 +142,15 @@
                         var onlinePayable = itemsTotal + shippingOnline;
                         var codDue = shippingCod;
                         document.getElementById('shipping-online-total').textContent = shippingOnline.toLocaleString('fa-IR');
+                        document.getElementById('shipping-cod-total').textContent = shippingCod.toLocaleString('fa-IR');
                         document.getElementById('online-payable-total').textContent = onlinePayable.toLocaleString('fa-IR');
 
                         // Toggle visibility of shipping online row
                         var rowOnline = document.getElementById('row-shipping-online');
                         if (rowOnline) rowOnline.style.display = (shippingOnline > 0) ? '' : 'none';
+
+                        var rowCod = document.getElementById('row-shipping-cod');
+                        if (rowCod) rowCod.style.display = 'none';
                     }
                     document.querySelectorAll('.shipping-method-radio').forEach(function(radio) {
                         radio.addEventListener('change', function() {
@@ -158,4 +173,5 @@
         </div>
     </div>
 </div>
+
 {% endblock %}
