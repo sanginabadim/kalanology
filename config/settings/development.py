@@ -79,5 +79,10 @@ LOGGING = {
             "level": "INFO",
             "propagate": False,
         },
+        "apps.orders": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
     },
 }

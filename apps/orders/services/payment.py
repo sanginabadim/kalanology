@@ -8,7 +8,10 @@ All ZarinPal SDK communication passes through the single seam
 
 from __future__ import annotations
 
+import logging
 import sys
+import math
+from functools import partial
 from decimal import Decimal
 from typing import Any
 
@@ -25,6 +28,8 @@ from zarinpal import ZarinPal
 from zarinpal_utils.Config import Config
 
 from ..models import Order, OrderStatus, PaymentAttempt, PaymentStatus
+
+logger = logging.getLogger(__name__)
 
 SALT = "kalanology.orders.payment.token"
 TOKEN_TTL_SECONDS = 900  # 15 minutes
@@ -77,26 +82,8 @@ def _get_kalanology_env() -> str:
     return env.str("KALANOLOGY_ENV", default=KALANOLOGY_ENV_DEFAULT)
 
 
-def _zarinpal_api(method: str, path: str, data: dict | None = None) -> dict:
-    """Single controlled boundary for all ZarinPal SDK calls."""
-
-    if env.bool("ZARINPAL_TEST_MODE", default=False):
-        raise RuntimeError(
-            "ZarinPal SDK called in test mode. "
-            "Patch apps.orders.services.payment._zarinpal_api with a "
-            "deterministic fake response, or set ZARINPAL_TEST_MODE=False "
-            "to allow real SDK calls."
-        )
-
-    merchant_id = env.str("ZARINPAL_MERCHANT_ID", default="")
-    access_token = env.str("ZARINPAL_ACCESS_TOKEN", default="")
-
-    if not merchant_id:
-        raise ConfigurationError(
-            "merchant_id_missing",
-            "ZARINPAL_MERCHANT_ID is not configured. "
-            "Set it in your .env file to enable ZarinPal integration.",
-        )
+def _get_zarinpal_endpoints() -> tuple[bool, str, str]:
+    """Return consistent REST and Gateway endpoints for the selected environment."""
 
     environment = _get_kalanology_env()
 
@@ -131,6 +118,39 @@ def _zarinpal_api(method: str, path: str, data: dict | None = None) -> dict:
             "Must be 'production', 'development', or 'test'.",
         )
 
+    api_base_url = (
+        "https://sandbox.zarinpal.com"
+        if sandbox
+        else "https://payment.zarinpal.com"
+    )
+    gateway_base_url = f"{api_base_url}/pg/StartPay/"
+
+    return sandbox, api_base_url, gateway_base_url
+
+
+def _zarinpal_api(method: str, path: str, data: dict | None = None) -> dict:
+    """Single controlled boundary for all ZarinPal SDK calls."""
+
+    if env.bool("ZARINPAL_TEST_MODE", default=False):
+        raise RuntimeError(
+            "ZarinPal SDK called in test mode. "
+            "Patch apps.orders.services.payment._zarinpal_api with a "
+            "deterministic fake response, or set ZARINPAL_TEST_MODE=False "
+            "to allow real SDK calls."
+        )
+
+    merchant_id = env.str("ZARINPAL_MERCHANT_ID", default="")
+    access_token = env.str("ZARINPAL_ACCESS_TOKEN", default="")
+
+    if not merchant_id:
+        raise ConfigurationError(
+            "merchant_id_missing",
+            "ZARINPAL_MERCHANT_ID is not configured. "
+            "Set it in your .env file to enable ZarinPal integration.",
+        )
+
+    sandbox, api_base_url, _ = _get_zarinpal_endpoints()
+
     config = Config(
         sandbox=sandbox,
         merchant_id=merchant_id,
@@ -138,8 +158,26 @@ def _zarinpal_api(method: str, path: str, data: dict | None = None) -> dict:
     )
 
     client = ZarinPal(config)
-    return client.request(method, path, data)
 
+    request_timeout = env.float(
+        "ZARINPAL_REQUEST_TIMEOUT_SECONDS",
+        default=15.0,
+    )
+    if not math.isfinite(request_timeout) or request_timeout <= 0:
+        raise ConfigurationError(
+            "invalid_request_timeout",
+            "ZARINPAL_REQUEST_TIMEOUT_SECONDS must be a positive finite number.",
+        )
+
+    # Apply a bounded timeout to every REST request made by this SDK client.
+    # No automatic retries are introduced.
+    client.http_client.request = partial(
+        client.http_client.request,
+        timeout=request_timeout,
+    )
+
+    client.base_url = api_base_url
+    return client.request(method, path, data)
 
 def _validate_amount(amount: Decimal) -> None:
     """Reject None, zero, negative, or non-integral amounts."""
@@ -274,11 +312,8 @@ def start_payment(order: Order, user) -> dict:
                 "/payment/callback/.",
             )
 
-    # 2. Select the customer gateway URL.
-    if env.bool("ZARINPAL_SANDBOX", default=False):
-        gateway_base_url = "https://sandbox.zarinpal.com/pg/StartPay/"
-    else:
-        gateway_base_url = "https://www.zarinpal.com/pg/StartPay/"
+    # 2. Select the customer gateway URL from the shared environment config.
+    _, _, gateway_base_url = _get_zarinpal_endpoints()
 
     # 3. Lock Order and create PaymentAttempt inside one transaction.
     with transaction.atomic():
@@ -316,13 +351,24 @@ def start_payment(order: Order, user) -> dict:
         )
 
     # Transaction committed. Order lock has been released.
-    # 4. Perform the gateway Request outside the transaction.
+    # 4. Prepare a short description from the order snapshot.
+    product_titles = list(
+        locked_order.items.order_by("id")
+        .values_list("product_title", flat=True)[:2]
+    )
+    description = f"پرداخت سفارش {locked_order.number}"
+    if len(product_titles) == 1:
+        description += f" - {product_titles[0]}"
+
+    # 5. Perform the gateway Request outside the transaction.
     try:
         response = _zarinpal_api(
             "POST",
             "/pg/v4/payment/request.json",
             data={
                 "amount": int(amount),
+                "currency": "IRT",
+                "description": description,
                 "callback_url": callback_url,
             },
         )
@@ -388,9 +434,176 @@ def start_payment(order: Order, user) -> dict:
             status=PaymentStatus.STARTED,
         ).update(status=PaymentStatus.AMBIGUOUS)
 
+        logger.error(
+            "ZarinPal payment request failed (exception_type=%s).",
+            type(exc).__name__,
+        )
         raise PaymentServiceError(
-            f"Error communicating with payment gateway: {exc}"
+            "Payment request could not be confirmed. Please contact support."
         ) from exc
+
+
+
+def _call_inquiry_network(authority: str) -> dict:
+    """Read payment status from ZarinPal without verifying it."""
+    return _zarinpal_api(
+        "POST",
+        "/pg/v4/payment/inquiry.json",
+        data={"authority": authority},
+    )
+
+
+def _parse_inquiry_response(response: Any) -> tuple[str | None, dict]:
+    """Accept only a well-formed response containing data.status."""
+    if not isinstance(response, dict):
+        return None, {}
+    payload = response.get("data")
+    if not isinstance(payload, dict):
+        return None, {}
+    status = payload.get("status")
+    if not isinstance(status, str) or not status:
+        return None, {}
+    return status.strip().upper(), payload
+
+
+def inquire_payment(order: Order, authority: str) -> VerifyResult:
+    """Use read-only Inquiry and finalize only a gateway VERIFIED status."""
+    if not authority or authority.startswith(LOCAL_MOCK_AUTHORITY_PREFIX):
+        return VerifyResult(
+            VerifyResult.REVIEW_REQUIRED,
+            "This payment authority cannot be inquired through ZarinPal.",
+        )
+
+    try:
+        attempt_initial = PaymentAttempt.objects.get(authority=authority)
+    except PaymentAttempt.DoesNotExist:
+        return VerifyResult(
+            VerifyResult.REVIEW_REQUIRED,
+            "Payment attempt not found.",
+        )
+
+    if attempt_initial.order_id != order.pk:
+        return VerifyResult(
+            VerifyResult.REVIEW_REQUIRED,
+            "Payment authority does not belong to this order.",
+            attempt=attempt_initial,
+        )
+
+    # Network I/O is outside the database transaction.
+    try:
+        response = _call_inquiry_network(authority)
+    except Exception as exc:
+        logger.error(
+            "ZarinPal Inquiry failed (attempt_id=%s exception_type=%s).",
+            attempt_initial.pk,
+            type(exc).__name__,
+        )
+        return VerifyResult(
+            VerifyResult.REVIEW_REQUIRED,
+            "Payment status could not be confirmed. Please try again later or contact support.",
+            attempt=attempt_initial,
+        )
+
+    gateway_status, payload = _parse_inquiry_response(response)
+    if gateway_status == "PAID":
+        logger.info(
+            "ZarinPal Inquiry reports PAID; starting Verify (attempt_id=%s).",
+            attempt_initial.pk,
+        )
+        return verify_payment(order, authority)
+
+    if gateway_status != "VERIFIED":
+        logger.warning(
+            "ZarinPal Inquiry did not confirm payment (attempt_id=%s gateway_status=%s).",
+            attempt_initial.pk,
+            gateway_status or "malformed",
+        )
+        return VerifyResult(
+            VerifyResult.REVIEW_REQUIRED,
+            "The gateway has not confirmed a verified payment.",
+            attempt=attempt_initial,
+        )
+
+    # Preserve the global lock order: Order first, then PaymentAttempt.
+    with transaction.atomic():
+        order_locked = Order.objects.select_for_update().get(
+            pk=attempt_initial.order_id
+        )
+        attempt_locked = PaymentAttempt.objects.select_for_update().get(
+            pk=attempt_initial.pk,
+            order=order_locked,
+            authority=authority,
+        )
+
+        if (
+            attempt_locked.status == PaymentStatus.VERIFIED
+            and order_locked.status == OrderStatus.PAID
+        ):
+            return VerifyResult(
+                VerifyResult.ALREADY_VERIFIED,
+                "This payment has already been verified.",
+                attempt=attempt_locked,
+            )
+
+        if attempt_locked.status not in (
+            PaymentStatus.STARTED,
+            PaymentStatus.AMBIGUOUS,
+        ):
+            return VerifyResult(
+                VerifyResult.REVIEW_REQUIRED,
+                "Payment attempt is not in a state that can be finalized by Inquiry.",
+                attempt=attempt_locked,
+            )
+
+        if order_locked.status != OrderStatus.PENDING_PAYMENT:
+            return VerifyResult(
+                VerifyResult.REVIEW_REQUIRED,
+                "Order is not in a state that can be paid.",
+                attempt=attempt_locked,
+            )
+
+        order_updated = Order.objects.filter(
+            pk=order_locked.pk,
+            version=order_locked.version,
+            status=OrderStatus.PENDING_PAYMENT,
+        ).update(
+            status=OrderStatus.PAID,
+            version=F("version") + 1,
+        )
+
+        attempt_updates = {
+            "status": PaymentStatus.VERIFIED,
+            "verified_at": timezone.now(),
+        }
+        ref_id = payload.get("ref_id")
+        if isinstance(ref_id, (str, int)) and not isinstance(ref_id, bool):
+            ref_id = str(ref_id).strip()
+            if ref_id:
+                attempt_updates["ref_id"] = ref_id
+
+        attempt_updated = PaymentAttempt.objects.filter(
+            pk=attempt_locked.pk,
+            order=order_locked,
+            authority=authority,
+            status__in=(PaymentStatus.STARTED, PaymentStatus.AMBIGUOUS),
+        ).update(**attempt_updates)
+
+        if order_updated != 1 or attempt_updated != 1:
+            transaction.set_rollback(True)
+            return VerifyResult(
+                VerifyResult.REVIEW_REQUIRED,
+                "Payment finalization conflicted with another update; manual review is required.",
+                attempt=attempt_locked,
+            )
+
+        attempt_locked.refresh_from_db()
+        result = VerifyResult(
+            VerifyResult.VERIFIED,
+            "Payment successfully verified.",
+            attempt=attempt_locked,
+        )
+
+    return result
 
 
 def _call_verify_network(authority: str, amount: int) -> dict:
@@ -407,27 +620,21 @@ def _call_verify_network(authority: str, amount: int) -> dict:
 
 
 def _parse_verify_response(response: dict) -> tuple:
-    """Safely extract an integer ZarinPal verify code from a response.
+    """Extract the Verify code only from a valid ZarinPal data payload.
 
-    Returns ``(code, payload)``. Anything that is not a dict, that lacks an
-    integer code, or that carries malformed ``data`` yields ``(None, {})``
-    so callers route it through the safe AMBIGUOUS/REVIEW_REQUIRED path.
+    Malformed or incomplete responses are routed to the safe
+    AMBIGUOUS/REVIEW_REQUIRED path.
     """
 
     if not isinstance(response, dict):
         return None, {}
 
     payload = response.get("data")
-
     if not isinstance(payload, dict):
-        payload = {}
+        return None, {}
 
-    code = response.get("code")
-
-    if not isinstance(code, int):
-        code = payload.get("code")
-
-    if not isinstance(code, int):
+    code = payload.get("code")
+    if type(code) is not int:
         return None, {}
 
     return code, payload
@@ -559,7 +766,8 @@ def verify_payment(order: Order, authority: str) -> VerifyResult:
     transition may initiate Verify. Duplicate calls do not re-initiate Verify.
 
     Code 100: atomic Attempt VERIFIED + Order PAID + Version increment.
-    Code 101: fresh database read only, no local state update.
+    Code 101: confirm already-finalized state or safely mark a pending
+    VERIFYING attempt AMBIGUOUS for later inquiry reconciliation.
     Unknown network outcomes: AMBIGUOUS or REVIEW_REQUIRED, never FAILED.
     """
 
@@ -629,6 +837,12 @@ def verify_payment(order: Order, authority: str) -> VerifyResult:
         )
 
     except Exception as exc:
+        logger.error(
+            "ZarinPal Verify request failed (attempt_id=%s, error_type=%s).",
+            attempt.pk,
+            type(exc).__name__,
+        )
+
         # Conditional VERIFYING -> AMBIGUOUS.
         updated = PaymentAttempt.objects.filter(
             pk=attempt.pk,
@@ -639,11 +853,14 @@ def verify_payment(order: Order, authority: str) -> VerifyResult:
             attempt.refresh_from_db()
 
             if attempt.status == PaymentStatus.VERIFIED:
-                return VerifyResult(
-                    VerifyResult.ALREADY_VERIFIED,
-                    "This payment has already been verified.",
-                    attempt=attempt,
-                )
+                order_fresh = Order.objects.get(pk=order_locked.pk)
+
+                if order_fresh.status == OrderStatus.PAID:
+                    return VerifyResult(
+                        VerifyResult.ALREADY_VERIFIED,
+                        "This payment has already been verified.",
+                        attempt=attempt,
+                    )
 
             if attempt.status == PaymentStatus.FAILED:
                 return VerifyResult(
@@ -654,21 +871,29 @@ def verify_payment(order: Order, authority: str) -> VerifyResult:
 
             return VerifyResult(
                 VerifyResult.REVIEW_REQUIRED,
-                f"Payment attempt was modified concurrently; status is "
-                f"{attempt.get_status_display()} (authority: {attempt.authority}). "
-                "Manual review required.",
+                "Payment status could not be confirmed. Please contact support.",
                 attempt=attempt,
             )
 
         attempt.status = PaymentStatus.AMBIGUOUS
         return VerifyResult(
             VerifyResult.REVIEW_REQUIRED,
-            f"Error verifying payment: {exc}",
+            "Payment status could not be confirmed. Please contact support.",
             attempt=attempt,
         )
 
     # Parse response code defensively.
     code, payload = _parse_verify_response(response)
+
+    if code == 100:
+        ref_id = payload.get("ref_id")
+        valid_ref_id = (
+            (type(ref_id) is int and ref_id > 0)
+            or (isinstance(ref_id, str) and bool(ref_id.strip()))
+        )
+
+        if not valid_ref_id:
+            code = None
 
     if code == 100:
         # Order-first finalization lock.
@@ -714,25 +939,56 @@ def verify_payment(order: Order, authority: str) -> VerifyResult:
         )
 
     if code == 101:
-        # Code 101: fresh database read only. No local state update.
-        attempt_fresh = PaymentAttempt.objects.get(pk=attempt.pk)
-        order_fresh = Order.objects.get(pk=order_locked.pk)
-
-        if (
-            attempt_fresh.status == PaymentStatus.VERIFIED
-            and order_fresh.status == OrderStatus.PAID
-        ):
-            return VerifyResult(
-                VerifyResult.ALREADY_VERIFIED,
-                "This payment has already been verified.",
-                attempt=attempt_fresh,
+        # Lock Order first, then Attempt, matching the finalization lock order.
+        with transaction.atomic():
+            order_fresh = Order.objects.select_for_update().get(
+                pk=order_locked.pk
+            )
+            attempt_fresh = PaymentAttempt.objects.select_for_update().get(
+                pk=attempt.pk,
+                order=order_fresh,
             )
 
-        return VerifyResult(
-            VerifyResult.REVIEW_REQUIRED,
-            "Payment status is unknown; manual review required.",
-            attempt=attempt_fresh,
-        )
+            if (
+                attempt_fresh.status == PaymentStatus.VERIFIED
+                and order_fresh.status == OrderStatus.PAID
+            ):
+                return VerifyResult(
+                    VerifyResult.ALREADY_VERIFIED,
+                    "This payment has already been verified.",
+                    attempt=attempt_fresh,
+                )
+
+            if (
+                attempt_fresh.status == PaymentStatus.VERIFYING
+                and order_fresh.status == OrderStatus.PENDING_PAYMENT
+            ):
+                updated = PaymentAttempt.objects.filter(
+                    pk=attempt_fresh.pk,
+                    order=order_fresh,
+                    status=PaymentStatus.VERIFYING,
+                ).update(status=PaymentStatus.AMBIGUOUS)
+
+                if updated == 1:
+                    attempt_fresh.status = PaymentStatus.AMBIGUOUS
+                else:
+                    attempt_fresh.refresh_from_db()
+
+                    if (
+                        attempt_fresh.status == PaymentStatus.VERIFIED
+                        and order_fresh.status == OrderStatus.PAID
+                    ):
+                        return VerifyResult(
+                            VerifyResult.ALREADY_VERIFIED,
+                            "This payment has already been verified.",
+                            attempt=attempt_fresh,
+                        )
+
+            return VerifyResult(
+                VerifyResult.REVIEW_REQUIRED,
+                "Payment status is unknown; manual review required.",
+                attempt=attempt_fresh,
+            )
 
     # Unknown, malformed, missing, incomplete, or non-final response code.
     # Never classify as FAILED. Conditional VERIFYING -> AMBIGUOUS.
@@ -745,11 +1001,14 @@ def verify_payment(order: Order, authority: str) -> VerifyResult:
         attempt.refresh_from_db()
 
         if attempt.status == PaymentStatus.VERIFIED:
-            return VerifyResult(
-                VerifyResult.ALREADY_VERIFIED,
-                "This payment has already been verified.",
-                attempt=attempt,
-            )
+            order_fresh = Order.objects.get(pk=order_locked.pk)
+
+            if order_fresh.status == OrderStatus.PAID:
+                return VerifyResult(
+                    VerifyResult.ALREADY_VERIFIED,
+                    "This payment has already been verified.",
+                    attempt=attempt,
+                )
 
         if attempt.status == PaymentStatus.FAILED:
             return VerifyResult(

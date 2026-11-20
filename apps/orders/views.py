@@ -5,6 +5,8 @@ pages are read-only. Orders are always looked up by ``number`` **and** by the
 requesting user, so no client-supplied id can reach somebody else's document.
 """
 
+import logging
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
@@ -16,7 +18,7 @@ from django.views.decorators.http import require_http_methods, require_POST
 from apps.cart.services.cart import cart_summary, get_cart_lines
 from apps.core.seo import NOINDEX_ROBOTS
 
-from .models import Order, OrderItem, PaymentAttempt
+from .models import Order, OrderItem, PaymentAttempt, PaymentStatus
 from .services.payment import (
     ConfigurationError,
     LOCAL_MOCK_AUTHORITY_PREFIX,
@@ -25,7 +27,7 @@ from .services.payment import (
     complete_local_mock_payment,
     is_local_mock_enabled,
     start_payment,
-    verify_payment,
+    inquire_payment,
 )
 from .services.pricing import calculate_shipping_allocations, resolve_shipping_cost
 
@@ -33,6 +35,8 @@ from .forms import CheckoutForm
 from .services.checkout import CheckoutError, EMPTY_CART_MESSAGE, place_order
 
 #: Same page size as the catalog.
+logger = logging.getLogger(__name__)
+
 ORDERS_PAGE_SIZE = 12
 
 NOT_CHECKOUTABLE_MESSAGE = (
@@ -230,34 +234,77 @@ def payment_start(request, order_id: int):
         messages.success(request, "به درگاه پرداخت منتقل شدید.")
     return redirect(result["gateway_url"])
 
-
 def payment_callback(request):
-    """ZarinPal callback URL.
+    """ZarinPal callback URL with safe diagnostic logging.
 
-    Session-independent: verifies the payment using the authority from the
-    query string.  On Status=OK calls ``verify_payment``; on NOK or missing
-    data returns an error without marking anything paid.
+    Session-independent: checks the payment status through Inquiry using the
+    query string. Sensitive gateway values are never written to logs.
     """
     status = request.GET.get("Status")
     authority = request.GET.get("Authority")
 
-    if status != "OK" or not authority:
+    logger.info(
+        "Payment callback received: method=%s status=%s authority_present=%s",
+        request.method,
+        status or "missing",
+        bool(authority),
+    )
+
+    if not authority:
+        logger.warning("Payment callback rejected: authority missing.")
         messages.error(request, "پرداخت توسط کاربر لغو شد یا داده ناقص است.")
         return redirect("orders:order_list")
 
     try:
         attempt = PaymentAttempt.objects.get(authority=authority)
     except PaymentAttempt.DoesNotExist:
+        logger.warning("Payment callback rejected: matching attempt not found.")
         messages.error(request, "دفعهٔ پرداخت یافت نشد.")
         return redirect("orders:order_list")
 
     order = attempt.order
 
     if authority.startswith(LOCAL_MOCK_AUTHORITY_PREFIX):
+        logger.warning(
+            "Payment callback rejected: local mock attempt_id=%s.",
+            attempt.pk,
+        )
         messages.error(request, "پرداخت آزمایشی محلی از مسیر بازگشت زرین‌پال قابل تأیید نیست.")
         return redirect("orders:detail", number=order.number)
 
-    result = verify_payment(order, authority)
+    if status == "NOK":
+        logger.info(
+            "Payment callback NOK received; local attempt state unchanged: attempt_id=%s.",
+            attempt.pk,
+        )
+        messages.error(request, "پرداخت توسط کاربر لغو شد یا داده ناقص است.")
+        return redirect("orders:order_list")
+
+    if status != "OK":
+        logger.warning(
+            "Payment callback rejected: unexpected status attempt_id=%s status=%s.",
+            attempt.pk,
+            status or "missing",
+        )
+        messages.error(request, "پرداخت توسط کاربر لغو شد یا داده ناقص است.")
+        return redirect("orders:order_list")
+
+    logger.info("Payment inquiry starting: attempt_id=%s.", attempt.pk)
+
+    try:
+        result = inquire_payment(order, authority)
+    except Exception:
+        logger.exception(
+            "Unexpected exception during payment inquiry: attempt_id=%s.",
+            attempt.pk,
+        )
+        raise
+
+    logger.info(
+        "Payment inquiry finished: attempt_id=%s result_code=%s.",
+        attempt.pk,
+        result.code,
+    )
 
     if result.code == VerifyResult.VERIFIED:
         messages.success(request, result.message)
@@ -269,7 +316,6 @@ def payment_callback(request):
 
     messages.error(request, result.message)
     return redirect("orders:detail", number=order.number)
-
 @require_http_methods(["GET", "POST"])
 @login_required
 def mock_payment(request, attempt_id: int):
